@@ -40,10 +40,9 @@ public final class Renderer: NSObject {
     private let shaders: ShaderLibrary
     private var testPattern: MTLTexture?
 
-    private var passes: MTLLibrary
-    private var copyPipeline: MTLRenderPipelineState
-    private var wallpaperPipeline: MTLRenderPipelineState
+    private var pipelines: Pipelines
     private let wallpaperTables: TableBuffers
+    private let hexagonalTables: TableBuffers
 
     /// Replaces the placeholder input; must be `width` x `height`.
     public var inputOverride: MTLTexture?
@@ -74,12 +73,9 @@ public final class Renderer: NSObject {
         feedback = try Self.makeTarget(device, label: "feedback")
 
 
-        passes = try shaders.makeLibrary(file: "Passes.metal")
-        copyPipeline = try Self.makePipeline(device, passes, fragment: "copy_fragment", format: Self.offscreenFormat)
-        wallpaperPipeline = try Self.makePipeline(
-            device, try shaders.makeLibrary(file: "Wallpaper.metal"),
-            fragment: "wallpaper_fragment", format: Self.offscreenFormat)
+        pipelines = try Pipelines(shaders)
         wallpaperTables = try TableBuffers(device, .wallpaper)
+        hexagonalTables = try TableBuffers(device, .hexagonal)
         super.init()
 
         testPattern = makeTexture(
@@ -91,15 +87,7 @@ public final class Renderer: NSObject {
     /// Recompiles every shader from source. On failure the running pipelines are
     /// left untouched, so a typo while live-editing does not kill the output.
     public func reloadShaders() throws {
-        let passes = try shaders.makeLibrary(file: "Passes.metal")
-        let copyPipeline = try Self.makePipeline(device, passes, fragment: "copy_fragment", format: Self.offscreenFormat)
-        let wallpaperPipeline = try Self.makePipeline(
-            device, try shaders.makeLibrary(file: "Wallpaper.metal"),
-            fragment: "wallpaper_fragment", format: Self.offscreenFormat)
-
-        self.passes = passes
-        self.copyPipeline = copyPipeline
-        self.wallpaperPipeline = wallpaperPipeline
+        pipelines = try Pipelines(shaders)
         displayPipelines.removeAll()
     }
 
@@ -111,25 +99,29 @@ public final class Renderer: NSObject {
 
         // Placeholder input: the test pattern stands in for the composited camera/images.
         encodePass(
-            commandBuffer, label: "inputs", target: filter, pipeline: copyPipeline,
+            commandBuffer, label: "inputs", target: filter, pipeline: pipelines.copy,
             textures: [inputOverride ?? testPattern].compactMap { $0 })
 
-        guard !bypassSymmetry, activeGroup.latticeType != .hexagonal else {
-            // (Hexagonal.metal is not ported yet, so those groups show the input too.)
-            encodePass(commandBuffer, label: "symmetry", target: fbo, pipeline: copyPipeline, textures: [filter])
+        guard !bypassSymmetry else {
+            encodePass(commandBuffer, label: "symmetry", target: fbo, pipeline: pipelines.copy, textures: [filter])
             return
         }
+
+        // Two shaders cover the 17 groups: one for the hexagonal lattice, one for the rest.
+        let hexagonal = activeGroup.latticeType == .hexagonal
+        let tables = hexagonal ? hexagonalTables : wallpaperTables
 
         var uniforms = Uniforms(
             parameters: parameters, lattice: lattice, group: activeGroup,
             elapsed: Float(CFAbsoluteTimeGetCurrent() - startTime),
             width: Self.width, height: Self.height)
         encodePass(
-            commandBuffer, label: "symmetry", target: fbo, pipeline: wallpaperPipeline,
+            commandBuffer, label: "symmetry", target: fbo,
+            pipeline: hexagonal ? pipelines.hexagonal : pipelines.wallpaper,
             textures: [filter, feedback]
         ) { encoder in
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
-            wallpaperTables.bind(to: encoder)
+            tables.bind(to: encoder)
         }
     }
 
@@ -284,7 +276,7 @@ public final class Renderer: NSObject {
 
     private func displayPipeline(for format: MTLPixelFormat) throws -> MTLRenderPipelineState {
         if let pipeline = displayPipelines[format] { return pipeline }
-        let pipeline = try Self.makePipeline(device, passes, fragment: "display_fragment", format: format)
+        let pipeline = try Pipelines.make(pipelines.passes, fragment: "display_fragment", format: format)
         displayPipelines[format] = pipeline
         return pipeline
     }
@@ -300,23 +292,44 @@ public final class Renderer: NSObject {
         texture.label = label
         return texture
     }
+}
 
-    private static func makePipeline(
-        _ device: MTLDevice, _ library: MTLLibrary, fragment: String, format: MTLPixelFormat
-    ) throws -> MTLRenderPipelineState {
+// MARK: - Pipelines
+
+/// Everything compiled from shader source, built as a unit so that a failed reload
+/// leaves the previous set in place.
+private struct Pipelines {
+    let passes: MTLLibrary
+    let copy: MTLRenderPipelineState
+    let wallpaper: MTLRenderPipelineState
+    let hexagonal: MTLRenderPipelineState
+
+    @MainActor
+    init(_ shaders: ShaderLibrary) throws {
+        passes = try shaders.makeLibrary(file: "Passes.metal")
+        copy = try Self.make(passes, fragment: "copy_fragment", format: Renderer.offscreenFormat)
+        wallpaper = try Self.make(
+            try shaders.makeLibrary(file: "Wallpaper.metal"),
+            fragment: "wallpaper_fragment", format: Renderer.offscreenFormat)
+        hexagonal = try Self.make(
+            try shaders.makeLibrary(file: "Hexagonal.metal"),
+            fragment: "hexagonal_fragment", format: Renderer.offscreenFormat)
+    }
+
+    static func make(_ library: MTLLibrary, fragment: String, format: MTLPixelFormat) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.label = fragment
         descriptor.vertexFunction = try library.function(named: "fullscreen_vertex")
         descriptor.fragmentFunction = try library.function(named: fragment)
         descriptor.colorAttachments[0].pixelFormat = format
-        return try device.makeRenderPipelineState(descriptor: descriptor)
+        return try library.device.makeRenderPipelineState(descriptor: descriptor)
     }
 }
 
 // MARK: - Symmetry table buffers
 
-/// A SymmetryTables uploaded for a symmetry shader; buffer indices 1...5 match the
-/// fragment function's arguments.
+/// A SymmetryTables uploaded for a symmetry shader; buffer indices from 1 up match
+/// the fragment function's arguments (the hexagonal one also takes color_region).
 private struct TableBuffers {
     let buffers: [MTLBuffer]
 
@@ -331,7 +344,7 @@ private struct TableBuffers {
         buffers = [
             try make(tables.tD), try make(tables.tDinverse),
             try make(tables.sectors), try make(tables.domains), try make(tables.domain),
-        ]
+        ] + (tables.colorRegion.isEmpty ? [] : [try make(tables.colorRegion)])
     }
 
     func bind(to encoder: MTLRenderCommandEncoder) {

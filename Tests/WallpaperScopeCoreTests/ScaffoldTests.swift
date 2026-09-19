@@ -79,6 +79,10 @@ import Testing
         let wallpaper = try ShaderLibrary(device: device, directory: ShaderLibrary.bundledDirectory)
             .makeLibrary(file: "Wallpaper.metal")
         #expect(wallpaper.functionNames.contains("wallpaper_fragment"))
+
+        let hexagonal = try ShaderLibrary(device: device, directory: ShaderLibrary.bundledDirectory)
+            .makeLibrary(file: "Hexagonal.metal")
+        #expect(hexagonal.functionNames.contains("hexagonal_fragment"))
     }
 
     /// With pixel coordinates sampled at pixel centres, two copy passes must

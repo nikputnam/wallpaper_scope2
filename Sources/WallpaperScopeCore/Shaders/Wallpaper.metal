@@ -10,17 +10,10 @@
 #define MATRICES_PER_SYMMETRY 8
 #define N_SECTORS_PLUS_ONE 17
 
-#define AMERGE(S, D) ((S) + (D) * (1.0 - (S)))
-
 // Which triangular sector of the unit cell (x, y) is in; 0 means "none", an error.
 static inline int wallpaper_sector(constant int *sectors, float x, float y) {
     return sectors[int(x < y) + 2 * int((x + y) < 1.0) + 4 * int(x < 0.5) + 8 * int(y < 0.5)
                    + 16 * int((y < 0.5 - x) || (y > 1.5 - x) || (y < x - 0.5) || (y > x + 0.5))];
-}
-
-// Distance on the cylinder: the frame wraps around in x.
-static inline float wrapped_distance(float2 a, float2 b, float2 boxwh) {
-    return min(length(b + boxwh - a), min(length(a - b), length(a + boxwh - b)));
 }
 
 fragment float4 wallpaper_fragment(FullscreenVertex in [[stage_in]],

@@ -47,9 +47,9 @@ import simd
     /// The symmetry operations used for the comparison come from the CPU tables, so
     /// this also checks the Swift and MSL sector lookups, the matrix packing and the
     /// buffer uploads against each other.
-    @Test(arguments: SymmetryTables.wallpaper.groups)
+    @Test(arguments: SymmetryGroup.allCases)
     func outputIsInvariantUnderItsGroup(group: SymmetryGroup) throws {
-        let tables = SymmetryTables.wallpaper
+        let tables = SymmetryTables.tables(for: group)
         let parameters = Parameters()
         parameters.symmetryID = group.rawValue
         parameters.infiniteRange = true
@@ -93,10 +93,11 @@ import simd
         // Guard against a trivially "symmetric" flat output.
         #expect(simd_reduce_max(spread) > 40, "\(group.label): output is nearly constant")
         // No error colours from the shader.
-        let yellow = stride(from: 0, to: output.count, by: 4).contains {
-            output[$0] == 255 && output[$0 + 1] == 255 && output[$0 + 2] == 0
+        let errorColour = stride(from: 0, to: output.count, by: 4).contains {
+            let (r, g, b) = (output[$0], output[$0 + 1], output[$0 + 2])
+            return (r == 255 && g == 255 && b == 0) || (r == 255 && g == 0 && b == 0)
         }
-        #expect(!yellow, "\(group.label): sector lookup failed somewhere")
+        #expect(!errorColour, "\(group.label): sector lookup failed somewhere")
     }
 
     /// Under the default finite-range weighting with no feedback, a P1 pattern with a
@@ -111,12 +112,12 @@ import simd
     /// Writes a contact sheet of every group for looking at. Opt-in via the environment.
     @Test func contactSheet() throws {
         guard let path = ProcessInfo.processInfo.environment["WALLPAPER_SCOPE_SNAPSHOT_DIR"] else { return }
-        let tables = SymmetryTables.wallpaper
-        let (columns, rows, step) = (4, 3, 4)
+        let groups = SymmetryGroup.allCases
+        let (columns, rows, step) = (5, 4, 4)
         let (tileW, tileH) = (width / step, height / step)
         var sheet = [UInt8](repeating: 255, count: columns * tileW * rows * tileH * 4)
 
-        for (index, group) in tables.groups.enumerated() {
+        for (index, group) in groups.enumerated() {
             let parameters = Parameters()
             parameters.symmetryID = group.rawValue
             parameters.latticeScale = 330
@@ -138,6 +139,6 @@ import simd
         }
         try PNGWriter.write(
             rgba: sheet, width: columns * tileW, height: rows * tileH,
-            to: URL(fileURLWithPath: path).appendingPathComponent("phase1-groups.png"))
+            to: URL(fileURLWithPath: path).appendingPathComponent("groups.png"))
     }
 }

@@ -5,8 +5,12 @@ import simd
 
 /// Checks of the transcribed tables that do not involve the GPU: that they are
 /// internally consistent, and that each one really is the group it claims to be.
+extension SymmetryTables: CustomTestStringConvertible {
+    public var testDescription: String { "\(family)" }
+}
+
 @Suite struct SymmetryTablesTests {
-    let tables = SymmetryTables.wallpaper
+    static let families = [SymmetryTables.wallpaper, .hexagonal]
 
     func linearPart(_ m: simd_float3x3) -> simd_float2x2 {
         simd_float2x2(columns: (SIMD2(m.columns.0.x, m.columns.0.y), SIMD2(m.columns.1.x, m.columns.1.y)))
@@ -27,7 +31,7 @@ import simd
         simd_length(v - v.rounded(.toNearestOrEven)) < 1e-5
     }
 
-    func matrices(_ group: SymmetryGroup) -> [simd_float3x3] {
+    func matrices(_ tables: SymmetryTables, _ group: SymmetryGroup) -> [simd_float3x3] {
         let base = tables.index(of: group)! * tables.matricesPerGroup
         return Array(tables.tD[base..<base + tables.domainCount(group)])
     }
@@ -41,19 +45,21 @@ import simd
             let boundaries: [Float] = [
                 p.x - p.y, p.x + p.y - 1, p.x - 0.5, p.y - 0.5,
                 p.y - 0.5 + p.x, p.y - 1.5 + p.x, p.y - p.x + 0.5, p.y - p.x - 0.5,
+                // hexagonal family
+                p.y - 1 + 2 * p.x, p.y - 1 + 0.5 * p.x, p.y - 0.5 + 0.5 * p.x, p.y - 2 + 2 * p.x,
             ]
             if boundaries.allSatisfy({ abs($0) > 0.02 }) { points.append(p) }
         }
         return points
     }
 
-    @Test func everyPointOfTheCellHasASector() {
+    @Test(arguments: families) func everyPointOfTheCellHasASector(tables: SymmetryTables) {
         for p in samplePoints {
-            #expect((1...16).contains(tables.sector(p)), "\(p)")
+            #expect((1..<tables.sectorsPlusOne).contains(tables.sector(p)), "\(p)")
         }
     }
 
-    @Test func inversesAreInverses() {
+    @Test(arguments: families) func inversesAreInverses(tables: SymmetryTables) {
         for group in tables.groups {
             let base = tables.index(of: group)! * tables.matricesPerGroup
             for d in 0..<tables.domainCount(group) {
@@ -73,7 +79,12 @@ import simd
     /// for nine groups, but in P4, P4M and P4G the original tables have the quarter
     /// turns labelled the other way round from the domain numbering (same parity),
     /// which has no visible effect.
-    @Test func imagesCoverEveryDomainWithTheRightParity() {
+    ///
+    /// The parity half is only asserted where the original tables have it. In P3 it
+    /// cannot hold (a group of odd order has no two-colouring), and in P3M1, P31M
+    /// and P6 the domain numbering does not follow one, so intrainversion on those
+    /// four gives a pattern without full colour symmetry, as it did in the OF app.
+    @Test(arguments: families) func imagesCoverEveryDomainWithTheRightParity(tables: SymmetryTables) {
         for group in tables.groups {
             var notPermutation = 0
             var wrongParity = 0
@@ -89,21 +100,24 @@ import simd
                 if landed.count != tables.domainCount(group) { notPermutation += 1 }
             }
             #expect(notPermutation == 0, "\(group.label)")
-            #expect(wrongParity == 0, "\(group.label)")
+            if ![SymmetryGroup.p3, .p3m1, .p31m, .p6].contains(group) {
+                #expect(wrongParity == 0, "\(group.label)")
+            }
         }
     }
 
     /// Modulo lattice translations the matrices must form a group of the right
     /// order, with the right number of orientation-reversing elements and the right
     /// highest rotation order.
-    @Test func pointGroupsAreRight() {
+    @Test(arguments: families) func pointGroupsAreRight(tables: SymmetryTables) {
         let expected: [SymmetryGroup: (order: Int, reversing: Int, maxRotation: Int)] = [
             .cmm: (4, 2, 2), .cm: (2, 1, 1), .p1: (1, 0, 1), .p2: (2, 0, 2),
             .pm: (2, 1, 1), .pg: (2, 1, 1), .pmm: (4, 2, 2), .pmg: (4, 2, 2), .pgg: (4, 2, 2),
             .p4: (4, 0, 4), .p4m: (8, 4, 4), .p4g: (8, 4, 4),
+            .p3: (3, 0, 3), .p3m1: (6, 3, 3), .p31m: (6, 3, 3), .p6: (6, 0, 6), .p6m: (12, 6, 6),
         ]
         for group in tables.groups {
-            let elements = matrices(group)
+            let elements = matrices(tables, group)
             let linear = elements.map(linearPart)
             let want = expected[group]!
             #expect(elements.count == want.order, "\(group.label)")
@@ -144,15 +158,16 @@ import simd
     /// Squaring an orientation-reversing element gives a pure translation by twice
     /// its glide vector. Mirrors only: pm, pmm. Glides only: pg, pgg.
     @Test func mirrorsAndGlidesAreWhereTheyShouldBe() {
+        let tables = SymmetryTables.wallpaper
         func isTrueGlide(_ m: simd_float3x3) -> Bool { !isLatticeVector(translation(m * m) / 2) }
 
         for group in [SymmetryGroup.pm, .pmm] {
-            for m in matrices(group) where linearPart(m).determinant < 0 {
+            for m in matrices(tables, group) where linearPart(m).determinant < 0 {
                 #expect(!isTrueGlide(m), "\(group.label) should have no glide among its representatives")
             }
         }
         for group in [SymmetryGroup.pg, .pgg] {
-            for m in matrices(group) where linearPart(m).determinant < 0 {
+            for m in matrices(tables, group) where linearPart(m).determinant < 0 {
                 #expect(isTrueGlide(m), "\(group.label) should have no mirror")
             }
         }
@@ -161,14 +176,31 @@ import simd
     /// Each group's operations, moved from lattice coordinates into pixel space on a
     /// lattice of its own type, must be rigid motions. This is what ties e.g. CMM to
     /// a rhombic cell: swapping the axes is only an isometry when |e1| = |e2|.
-    @Test func operationsAreIsometriesOnTheirLattice() {
+    @Test(arguments: families) func operationsAreIsometriesOnTheirLattice(tables: SymmetryTables) {
         for group in tables.groups {
             let lattice = Lattice.make(
                 group: group, scale: 173, aspectRatio: 0.62, rotation: 0.4, angle: 1.0,
                 width: 1280, height: 960)
-            for m in matrices(group) {
+            for m in matrices(tables, group) {
                 let pixel = lattice.skew * linearPart(m) * lattice.unskew
                 #expect(isClose(pixel.transpose * pixel, matrix_identity_float2x2, tolerance: 1e-3), "\(group.label)")
+            }
+        }
+    }
+}
+
+extension SymmetryTablesTests {
+    /// P3M1 and P31M have the same point group and differ only in how the mirrors
+    /// sit on the lattice: along the long diagonals of the 60 degree cell in P3M1,
+    /// along the shortest lattice vectors in P31M.
+    @Test func p3m1AndP31mHaveTheirMirrorsTheRightWayRound() {
+        let tables = SymmetryTables.hexagonal
+        let long: [SIMD2<Float>] = [SIMD2(1, 1), SIMD2(2, -1), SIMD2(-1, 2)]
+        let short: [SIMD2<Float>] = [SIMD2(1, 0), SIMD2(0, 1), SIMD2(1, -1)]
+        for (group, axes) in [(SymmetryGroup.p3m1, long), (.p31m, short)] {
+            for m in matrices(tables, group) where linearPart(m).determinant < 0 {
+                let fixesAnAxis = axes.contains { simd_length(linearPart(m) * $0 - $0) < 1e-5 }
+                #expect(fixesAnAxis, "\(group.label)")
             }
         }
     }

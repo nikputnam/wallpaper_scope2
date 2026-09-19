@@ -47,6 +47,14 @@ static inline float glmod(float x, float y) { return x - y * floor(x / y); }
 static inline float2 glmod(float2 x, float y) { return x - y * floor(x / y); }
 static inline int glmod(int x, int y) { int r = x % y; return (r < 0) ? r + y : r; }
 
+// "Over" for alpha alone: S on top of D.
+#define AMERGE(S, D) ((S) + (D) * (1.0 - (S)))
+
+// Distance on the cylinder: the frame wraps around in x. boxwh = (width, 0).
+static inline float wrapped_distance(float2 a, float2 b, float2 boxwh) {
+    return min(length(b + boxwh - a), min(length(a - b), length(a + boxwh - b)));
+}
+
 // From https://stackoverflow.com/questions/15095909 (WTFPL).
 // All components are in the range [0, 1], including hue.
 static inline float3 rgb2hsv(float3 c) {

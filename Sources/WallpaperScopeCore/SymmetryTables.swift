@@ -13,6 +13,8 @@ public struct SymmetryTables: Sendable {
     public enum Family: Sendable {
         /// wallpaper.frag: the 12 groups on rhombic, oblique, rectangular and square lattices.
         case wallpaper
+        /// hexagonal.frag: the 5 groups on the hexagonal lattice.
+        case hexagonal
     }
 
     public let family: Family
@@ -29,6 +31,13 @@ public struct SymmetryTables: Sendable {
     public let domain: [Int32]
     public let tD: [simd_float3x3]
     public let tDinverse: [simd_float3x3]
+    /// Colour-rotation offset of each sector, laid out like `domain`. Hexagonal family only.
+    public let colorRegion: [Int32]
+
+    /// The tables that cover a group.
+    public static func tables(for group: SymmetryGroup) -> SymmetryTables {
+        group.latticeType == .hexagonal ? .hexagonal : .wallpaper
+    }
 
     public func index(of group: SymmetryGroup) -> Int? { groups.firstIndex(of: group) }
 
@@ -59,6 +68,9 @@ public struct SymmetryTables: Sendable {
             let corner = (y < 0.5 - x) || (y > 1.5 - x) || (y < x - 0.5) || (y > x + 0.5)
             return (x < y ? 1 : 0) + (x + y < 1 ? 2 : 0) + (x < 0.5 ? 4 : 0) + (y < 0.5 ? 8 : 0)
                 + (corner ? 16 : 0)
+        case .hexagonal:
+            return (x < y ? 1 : 0) + (x + y > 1 ? 2 : 0) + (y > 1 - 2 * x ? 4 : 0)
+                + (y > 1 - 0.5 * x ? 8 : 0) + (y > 0.5 - 0.5 * x ? 16 : 0) + (y > 2 - 2 * x ? 32 : 0)
         }
     }
 }
@@ -207,7 +219,100 @@ extension SymmetryTables {
             domains: [4, 2, 1, 2, 2, 2, 4, 4, 4, 4, 8, 8],
             domain: domain.flatMap { $0 },
             tD: tD.flatMap { padded($0, to: matricesPerGroup) },
-            tDinverse: tDinverse.flatMap { padded($0, to: matricesPerGroup) }
+            tDinverse: tDinverse.flatMap { padded($0, to: matricesPerGroup) },
+            colorRegion: []
+        )
+    }()
+}
+
+// MARK: - hexagonal.frag tables
+
+extension SymmetryTables {
+    public static let hexagonal: SymmetryTables = {
+        let id = matrix_identity_float3x3
+        let root3 = Float(3).squareRoot()
+
+        // Swap the two lattice axes: a mirror along the cell's long diagonal.
+        let S = mat3(0, 1, 0, 1, 0, 0, 0, 0, 1)
+
+        let transMhalf = translate(-0.5, -0.5)
+        let transPhalf = translate(0.5, 0.5)
+        let transMhalfX = translate(-0.5, 0)
+        let transPhalfX = translate(0.5, 0)
+        let reflectY = mat3(1, 0, 0, 0, -1, 0, 0, 0, 1)
+        let reflectX = mat3(-1, 0, 0, 0, 1, 0, 0, 0, 1)
+
+        // Lattice coordinates <-> a Cartesian frame in which the 60 degree cell is drawn true.
+        let hexSkew = mat3(1, 0, 0, 0.5, root3 / 2, 0, 0, 0, 1)
+        let hexUnSkew = mat3(1, 0, 0, -1 / root3, 2 / root3, 0, 0, 0, 1)
+
+        // Mirror along the cell's short diagonal.
+        let B = transPhalf * reflectY * S * reflectY * transMhalf
+        // Mirror in the perpendicular bisector of e1.
+        let V = hexUnSkew * transPhalfX * reflectX * transMhalfX * hexSkew
+
+        let groups: [SymmetryGroup] = [.p3, .p3m1, .p31m, .p6, .p6m]
+
+        let tD: [[simd_float3x3]] = [
+            /* p3   */ [id, V * S, S * V],
+            /* p3m1 */ [id, S, S * V * S, S * V * S * V, S * V, V],
+            /* p31m */ [id, V * S * V * S, V * S, V * S * V * S * B, B, V * S * B],
+            /* p6   */ [id, V * S * V * S, V * S, V * S * V * B, V * B, V * S * V * S * V * B],
+            /* p6m  */
+            [
+                V, V * S, V * S * V, id, B, V * S * V * B,
+                V * S * B, V * B, S * V * B, S * B, S, S * V,
+            ],
+        ]
+
+        let tDinverse: [[simd_float3x3]] = [
+            /* p3   */ [id, S * V, V * S],
+            /* p3m1 */ [id, S, S * V * S, V * S * V * S, V * S, V],
+            /* p31m */ [id, S * V * S * V, S * V, B * S * V * S * V, B, B * S * V],
+            /* p6   */ [id, S * V * S * V, S * V, B * V * S * V, B * V, B * V * S * V * S * V],
+            /* p6m  */
+            [
+                V, S * V, V * S * V, id, B, B * V * S * V,
+                B * S * V, B * V, B * V * S, B * S, S, V * S,
+            ],
+        ]
+
+        // Index 0 of each row is the "no sector" slot; then sectors 1...12.
+        let domain: [[Int32]] = [
+            /* p3   */ [0, 1, 1, 0, 0, 2, 2, 1, 1, 0, 0, 2, 2],
+            /* p3m1 */ [0, 2, 3, 1, 1, 4, 5, 3, 2, 0, 0, 5, 4],
+            /* p31m */ [0, 0, 0, 1, 3, 4, 4, 5, 5, 3, 1, 2, 2],
+            /* p6   */ [0, 0, 0, 1, 3, 4, 4, 5, 5, 3, 1, 2, 2],
+            /* p6m  */ [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0],
+        ]
+        // The same for all five groups.
+        let colorRegion: [Int32] = [0, 0, 1, 1, 1, 1, 0, 0, -1, -1, -1, -1, 0]
+
+        let matricesPerGroup = 12
+        let sectorsPlusOne = 13
+        precondition(tD.count == groups.count && tDinverse.count == groups.count)
+        precondition(domain.allSatisfy { $0.count == sectorsPlusOne } && colorRegion.count == sectorsPlusOne)
+
+        return SymmetryTables(
+            family: .hexagonal,
+            groups: groups,
+            matricesPerGroup: matricesPerGroup,
+            sectorsPlusOne: sectorsPlusOne,
+            sectors: [
+                1, 12, 0, 0, 2, 0, 0, 0,  //  0 -  7
+                0, 0, 0, 0, 0, 0, 0, 0,  //  8 - 15
+                0, 11, 0, 0, 3, 10, 4, 9,  // 16 - 23
+                0, 0, 0, 0, 0, 0, 0, 8,  // 24 - 31
+                0, 0, 0, 0, 0, 0, 0, 0,  // 32 - 39
+                0, 0, 0, 0, 0, 0, 0, 0,  // 40 - 47
+                0, 0, 0, 0, 0, 0, 5, 0,  // 48 - 55
+                0, 0, 0, 0, 0, 0, 6, 7,  // 56 - 63
+            ],
+            domains: [3, 6, 6, 6, 12],
+            domain: domain.flatMap { $0 },
+            tD: tD.flatMap { padded($0, to: matricesPerGroup) },
+            tDinverse: tDinverse.flatMap { padded($0, to: matricesPerGroup) },
+            colorRegion: Array(repeating: colorRegion, count: groups.count).flatMap { $0 }
         )
     }()
 }

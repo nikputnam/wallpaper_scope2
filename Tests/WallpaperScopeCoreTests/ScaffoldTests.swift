@@ -22,10 +22,11 @@ import Testing
     }
 
     @Test func displayUniformsMatchMetalLayout() {
-        #expect(MemoryLayout<DisplayUniforms>.stride == 24)
+        #expect(MemoryLayout<DisplayUniforms>.stride == 32)
         #expect(MemoryLayout<DisplayUniforms>.offset(of: \.imageSize) == 8)
-        #expect(MemoryLayout<DisplayUniforms>.offset(of: \.padding) == 16)
-        #expect(MemoryLayout<DisplayUniforms>.offset(of: \.copies) == 20)
+        #expect(MemoryLayout<DisplayUniforms>.offset(of: \.canvasSize) == 16)
+        #expect(MemoryLayout<DisplayUniforms>.offset(of: \.padding) == 24)
+        #expect(MemoryLayout<DisplayUniforms>.offset(of: \.copies) == 28)
     }
 
     @Test func inputUniformsMatchMetalLayout() {
@@ -106,7 +107,9 @@ import Testing
     }
 
     @Test func displayShowsTwoCopiesOnWhite() throws {
-        let renderer = try Renderer(parameters: Parameters())
+        let parameters = Parameters()
+        parameters.hideCone = true  // just the strip
+        let renderer = try Renderer(parameters: parameters)
         renderer.bypassSymmetry = true
         renderer.inputOverride = renderer.makeTexture(
             rgba: TestPattern.pixels(width: width, height: height), width: width, height: height)

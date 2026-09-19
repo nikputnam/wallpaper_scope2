@@ -15,12 +15,36 @@ public final class Renderer: NSObject {
     public static let padding: Float = 30
     public static let displayCopies = 2
 
-    /// The window content at 1:1, for sizing views.
+    /// The strip of pattern copies with its border, at 1:1.
     public static var canvasSize: CGSize {
         CGSize(
             width: CGFloat(displayCopies * width) + 2 * CGFloat(padding),
             height: CGFloat(height) + 2 * CGFloat(padding))
     }
+
+    /// The OF app's window: twice as tall as the strip, with the vessel drawn about
+    /// its centre, half over the bottom of the pattern and half over the white below.
+    public static var canvasSizeWithCone: CGSize {
+        CGSize(width: canvasSize.width, height: 2 * CGFloat(height) + 2 * CGFloat(padding))
+    }
+
+    /// The layout being displayed: hiding the vessel gives its half of the window back.
+    public var currentCanvasSize: CGSize {
+        parameters.hideCone ? Self.canvasSize : Self.canvasSizeWithCone
+    }
+
+    public static let depthFormat = MTLPixelFormat.depth32Float
+
+    /// The vessel's orientation. Advanced once per displayed frame.
+    public var coneOrientation = ConeOrientation()
+    /// The pointer while the mouse is down, in the OF app's terms: -1...1 across the
+    /// first copy of the pattern, y down. The vessel follows it.
+    public var coneDrag: SIMD2<Float>?
+
+    private var coneVertices: MTLBuffer?
+    private var coneIndices: MTLBuffer?
+    private var coneShape: [Float] = []
+    private var coneDepthState: MTLDepthStencilState?
 
     // RGBA8 rather than a float format on purpose: it is what the OF app's FBOs
     // used, and the 8-bit quantisation is part of how the feedback loop looks.
@@ -65,7 +89,7 @@ public final class Renderer: NSObject {
 
     private var lockedLatticeType = LatticeType.oblique
     private let startTime = CFAbsoluteTimeGetCurrent()
-    private var displayPipelines: [MTLPixelFormat: MTLRenderPipelineState] = [:]
+    private var displayPipelineCache: [MTLPixelFormat: (flat: MTLRenderPipelineState, cone: MTLRenderPipelineState)] = [:]
 
     private var reportedDisplayError = false
 
@@ -146,7 +170,7 @@ public final class Renderer: NSObject {
     /// left untouched, so a typo while live-editing does not kill the output.
     public func reloadShaders() throws {
         pipelines = try Pipelines(shaders)
-        displayPipelines.removeAll()
+        displayPipelineCache.removeAll()
     }
 
     // MARK: Frame
@@ -343,25 +367,78 @@ public final class Renderer: NSObject {
         }
     }
 
-    /// Encodes the presentation of `fbo` into an arbitrary colour attachment.
+    /// Encodes the presentation of `fbo` into an arbitrary colour attachment. The
+    /// pass needs a `depthFormat` depth attachment, cleared to 1, for the vessel.
     public func encodeDisplay(
         into commandBuffer: MTLCommandBuffer, descriptor: MTLRenderPassDescriptor,
         size: SIMD2<Float>, format: MTLPixelFormat
     ) throws {
-        let pipeline = try displayPipeline(for: format)
+        let pipelines = try displayPipelines(for: format)
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor) else { return }
         encoder.label = "display"
 
+        let canvas = SIMD2(Float(currentCanvasSize.width), Float(currentCanvasSize.height))
         var uniforms = DisplayUniforms(
             drawableSize: size,
             imageSize: SIMD2(Float(Self.width), Float(Self.height)),
+            canvasSize: canvas,
             padding: Self.padding,
             copies: Int32(Self.displayCopies))
-        encoder.setRenderPipelineState(pipeline)
+        encoder.setRenderPipelineState(pipelines.flat)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<DisplayUniforms>.stride, index: 0)
         encoder.setFragmentTexture(fbo, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+
+        if !parameters.hideCone {
+            encodeCone(encoder, pipeline: pipelines.cone, drawableSize: size, canvasSize: canvas)
+        }
         encoder.endEncoding()
+    }
+
+    private func encodeCone(
+        _ encoder: MTLRenderCommandEncoder, pipeline: MTLRenderPipelineState,
+        drawableSize: SIMD2<Float>, canvasSize: SIMD2<Float>
+    ) {
+        // The OF app rebuilt the mesh when a cone knob moved; same here.
+        let shape = [parameters.coneRadius, parameters.coneHeight, parameters.coneFlare, parameters.coneTextureSpan]
+        if shape != coneShape || coneVertices == nil {
+            let vertices = ConeMesh.vertices(
+                radius: shape[0], height: shape[1], flare: shape[2], textureSpan: shape[3],
+                frameWidth: Float(Self.width), frameHeight: Float(Self.height))
+            coneVertices = vertices.withUnsafeBytes { device.makeBuffer(bytes: $0.baseAddress!, length: $0.count) }
+            coneShape = shape
+        }
+        if coneIndices == nil {
+            coneIndices = ConeMesh.indices.withUnsafeBytes {
+                device.makeBuffer(bytes: $0.baseAddress!, length: $0.count)
+            }
+            let depth = MTLDepthStencilDescriptor()
+            depth.depthCompareFunction = .lessEqual
+            depth.isDepthWriteEnabled = true
+            coneDepthState = device.makeDepthStencilState(descriptor: depth)
+        }
+        guard let coneVertices, let coneIndices, let coneDepthState else { return }
+
+        // The 3D scene covers the canvas, which sits aspect-fitted in the drawable.
+        let fit = min(drawableSize.x / canvasSize.x, drawableSize.y / canvasSize.y)
+        let origin = 0.5 * (drawableSize - fit * canvasSize)
+        encoder.setViewport(
+            MTLViewport(
+                originX: Double(origin.x), originY: Double(origin.y),
+                width: Double(fit * canvasSize.x), height: Double(fit * canvasSize.y), znear: 0, zfar: 1))
+
+        var uniforms = ConeUniforms(
+            orientation: coneOrientation, coneRotation: parameters.coneRotation,
+            canvasSize: canvasSize, frameSize: SIMD2(Float(Self.width), Float(Self.height)))
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setDepthStencilState(coneDepthState)
+        encoder.setCullMode(.none)
+        encoder.setVertexBuffer(coneVertices, offset: 0, index: 0)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<ConeUniforms>.stride, index: 1)
+        encoder.setFragmentTexture(fbo, index: 0)
+        encoder.drawIndexedPrimitives(
+            type: .triangle, indexCount: ConeMesh.indices.count, indexType: .uint16,
+            indexBuffer: coneIndices, indexBufferOffset: 0)
     }
 
     /// Renders one frame without a view and returns the pattern as RGBA8, row 0 at the top.
@@ -382,10 +459,22 @@ public final class Renderer: NSObject {
             throw Error.cannotAllocate("display target")
         }
 
+        let depthDescriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: Self.depthFormat, width: width, height: height, mipmapped: false)
+        depthDescriptor.usage = .renderTarget
+        depthDescriptor.storageMode = .private
+        guard let depth = device.makeTexture(descriptor: depthDescriptor) else {
+            throw Error.cannotAllocate("display depth")
+        }
+
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
+        pass.depthAttachment.texture = depth
+        pass.depthAttachment.loadAction = .clear
+        pass.depthAttachment.clearDepth = 1
+        pass.depthAttachment.storeAction = .dontCare
 
         let commandBuffer = queue.makeCommandBuffer()!
         encodeFrame(into: commandBuffer)
@@ -470,12 +559,21 @@ public final class Renderer: NSObject {
         encoder.endEncoding()
     }
 
-    private func displayPipeline(for format: MTLPixelFormat) throws -> MTLRenderPipelineState {
-        if let pipeline = displayPipelines[format] { return pipeline }
-        let pipeline = try Pipelines.make(
-            pipelines.passes, fragment: "display_fragment", format: format, blended: false)
-        displayPipelines[format] = pipeline
-        return pipeline
+    /// The two pipelines that draw into the view, which depend on its pixel format.
+    private func displayPipelines(
+        for format: MTLPixelFormat
+    ) throws -> (flat: MTLRenderPipelineState, cone: MTLRenderPipelineState) {
+        if let cached = displayPipelineCache[format] { return cached }
+        let made = (
+            flat: try Pipelines.make(
+                pipelines.passes, fragment: "display_fragment", format: format, blended: false,
+                depthFormat: Self.depthFormat),
+            cone: try Pipelines.make(
+                pipelines.cone, vertex: "cone_vertex", fragment: "cone_fragment", format: format,
+                depthFormat: Self.depthFormat)
+        )
+        displayPipelineCache[format] = made
+        return made
     }
 
     private static func makeTarget(_ device: MTLDevice, label: String) throws -> MTLTexture {
@@ -504,6 +602,7 @@ private struct Pipelines {
     let lumaScale: MTLRenderPipelineState
     let lumaHistogram: MTLComputePipelineState
     let lumaThresholds: MTLComputePipelineState
+    let cone: MTLLibrary
 
     @MainActor
     init(_ shaders: ShaderLibrary) throws {
@@ -523,6 +622,7 @@ private struct Pipelines {
         lumaScale = try Self.make(luma, fragment: "luma_scale_fragment", format: Renderer.offscreenFormat)
         lumaHistogram = try luma.device.makeComputePipelineState(function: try luma.function(named: "luma_histogram"))
         lumaThresholds = try luma.device.makeComputePipelineState(function: try luma.function(named: "luma_thresholds"))
+        cone = try shaders.makeLibrary(file: "Cone.metal")
     }
 
     /// `blended` reproduces ofEnableAlphaBlending(), which the OF app left on for
@@ -531,11 +631,13 @@ private struct Pipelines {
     /// a becomes a * a. Partly transparent areas therefore fade a little more with
     /// every pass they go through, and the look of the feedback depends on it.
     static func make(
-        _ library: MTLLibrary, fragment: String, format: MTLPixelFormat, blended: Bool = true
+        _ library: MTLLibrary, vertex: String = "fullscreen_vertex", fragment: String,
+        format: MTLPixelFormat, blended: Bool = true, depthFormat: MTLPixelFormat = .invalid
     ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.label = fragment
-        descriptor.vertexFunction = try library.function(named: "fullscreen_vertex")
+        descriptor.depthAttachmentPixelFormat = depthFormat
+        descriptor.vertexFunction = try library.function(named: vertex)
         descriptor.fragmentFunction = try library.function(named: fragment)
         let attachment = descriptor.colorAttachments[0]!
         attachment.pixelFormat = format
@@ -592,6 +694,8 @@ extension Renderer: MTKViewDelegate {
         else { return }
 
         encodeFrame(into: commandBuffer)
+        coneOrientation.advance(
+            elapsed: Float(CFAbsoluteTimeGetCurrent() - startTime), spin: parameters.spin, drag: coneDrag)
         do {
             try encodeDisplay(
                 into: commandBuffer, descriptor: descriptor,

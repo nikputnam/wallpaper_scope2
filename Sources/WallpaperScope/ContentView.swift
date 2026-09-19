@@ -56,8 +56,11 @@ struct MetalView: NSViewRepresentable {
     let renderer: Renderer
 
     func makeNSView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: renderer.device)
+        let view = PatternView(frame: .zero, device: renderer.device)
+        view.renderer = renderer
         view.colorPixelFormat = .bgra8Unorm
+        view.depthStencilPixelFormat = Renderer.depthFormat
+        view.clearDepth = 1
         view.framebufferOnly = true
         view.preferredFramesPerSecond = 60
         // MTKView holds its delegate weakly; AppModel owns the renderer.
@@ -66,4 +69,28 @@ struct MetalView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: MTKView, context: Context) {}
+}
+
+/// Holding the mouse down turns the vessel to follow the pointer, as in
+/// ofApp::mousePressed/Dragged/Released.
+final class PatternView: MTKView {
+    weak var renderer: Renderer?
+
+    override func mouseDown(with event: NSEvent) { drag(event) }
+    override func mouseDragged(with event: NSEvent) { drag(event) }
+    override func mouseUp(with event: NSEvent) { renderer?.coneDrag = nil }
+
+    private func drag(_ event: NSEvent) {
+        guard let renderer else { return }
+        // Pointer position on the canvas, in the OF window's pixels (y down).
+        let canvas = renderer.currentCanvasSize
+        let fit = min(bounds.width / canvas.width, bounds.height / canvas.height)
+        let point = convert(event.locationInWindow, from: nil)
+        let x = (point.x - (bounds.width - fit * canvas.width) / 2) / fit
+        let y = ((bounds.height - point.y) - (bounds.height - fit * canvas.height) / 2) / fit
+
+        // dragXY in the OF app: measured against one pattern's size, not the window's.
+        let (w, h) = (CGFloat(Renderer.width), CGFloat(Renderer.height))
+        renderer.coneDrag = SIMD2(Float((2 * x - w) / w), Float((2 * y - h) / h))
+    }
 }

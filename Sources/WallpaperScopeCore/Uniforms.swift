@@ -79,12 +79,17 @@ public struct Uniforms {
 public struct DisplayUniforms {
     public var drawableSize: SIMD2<Float>
     public var imageSize: SIMD2<Float>
+    /// The whole layout, which is aspect-fitted into the drawable.
+    public var canvasSize: SIMD2<Float>
     public var padding: Float
     public var copies: Int32
 
-    public init(drawableSize: SIMD2<Float>, imageSize: SIMD2<Float>, padding: Float, copies: Int32) {
+    public init(
+        drawableSize: SIMD2<Float>, imageSize: SIMD2<Float>, canvasSize: SIMD2<Float>, padding: Float, copies: Int32
+    ) {
         self.drawableSize = drawableSize
         self.imageSize = imageSize
+        self.canvasSize = canvasSize
         self.padding = padding
         self.copies = copies
     }

@@ -89,3 +89,66 @@ public struct DisplayUniforms {
         self.copies = copies
     }
 }
+
+/// Where an input layer's pixels come from.
+public struct InputSource {
+    /// The part of the texture that is shown, in texture pixels. It is stretched
+    /// over one whole frame, and it is the "image" as far as imadj is concerned:
+    /// rotation and spotlight are centred on it and its edges are where white begins.
+    public var cropOrigin: SIMD2<Float>
+    public var cropSize: SIMD2<Float>
+    /// Source pixels per unit of spotlight margin.
+    public var marginUnit: Float
+
+    /// A camera frame, centre-cropped to the frame's shape. The OF app asked for
+    /// (and got) 640 x 480 video, the same shape as its 1280 x 960 frame, and simply
+    /// stretched it. Current cameras deliver 16:9 whatever is asked for, which
+    /// stretching would squash. The margin unit keeps the spotlight's soft edge as
+    /// wide on screen as it was with a 640 pixel wide source.
+    public static func camera(textureSize: SIMD2<Float>, frameSize: SIMD2<Float>) -> InputSource {
+        let shape = frameSize.x / frameSize.y
+        var crop = textureSize
+        if textureSize.x / textureSize.y > shape {
+            crop.x = (textureSize.y * shape).rounded()
+        } else {
+            crop.y = (textureSize.x / shape).rounded()
+        }
+        return InputSource(
+            cropOrigin: ((textureSize - crop) / 2).rounded(.down), cropSize: crop, marginUnit: 100 * crop.x / 640)
+    }
+
+    /// A still image, already drawn unscaled into a frame-sized texture.
+    /// `imageSize` is the size of the original, which may be bigger than the frame.
+    public static func image(imageSize: SIMD2<Float>) -> InputSource {
+        InputSource(cropOrigin: .zero, cropSize: imageSize, marginUnit: 100)
+    }
+}
+
+/// Mirrors `struct InputUniforms` in Shaders/ImAdj.metal.
+public struct InputUniforms {
+    public var offset: SIMD2<Float>
+    public var frameSize: SIMD2<Float>
+    public var texScale: SIMD2<Float>
+    public var texOrigin: SIMD2<Float>
+    public var width: Float
+    public var height: Float
+    public var angle: Float
+    public var scale: Float
+    public var radius: Float
+    public var w: Float
+
+    /// Port of the uniforms and draw rectangle in ImageInput::draw().
+    public init(layer: InputLayer, source: InputSource, frameSize: SIMD2<Float>, stretched: Bool) {
+        // int(x * WW), int(y * HH)
+        offset = SIMD2((layer.x * frameSize.x).rounded(.towardZero), (layer.y * frameSize.y).rounded(.towardZero))
+        self.frameSize = frameSize
+        texScale = stretched ? source.cropSize / frameSize : SIMD2(1, 1)
+        texOrigin = source.cropOrigin
+        width = source.cropSize.x
+        height = source.cropSize.y
+        angle = layer.angle
+        scale = exp(-layer.scale)
+        radius = layer.spotlight
+        w = source.marginUnit * layer.spotlightMargin
+    }
+}

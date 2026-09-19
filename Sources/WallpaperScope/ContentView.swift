@@ -18,6 +18,7 @@ struct ContentView: View {
         ZStack(alignment: .bottomLeading) {
             if let renderer = model.renderer {
                 MetalView(renderer: renderer)
+                    .dropDestination(for: URL.self) { urls, _ in model.open(urls) }
             } else {
                 Color.black
             }

@@ -34,12 +34,46 @@ struct ControlsView: View {
                 ForEach(Parameters.toggleSpecs, id: \.label) { spec in
                     Toggle(spec.label, isOn: binding(spec.keyPath))
                 }
+                Divider()
+                ForEach(parameters.inputs.indices, id: \.self) { index in
+                    DisclosureGroup("img\(index)") { layerControls(index) }
+                }
             }
             .font(.caption)
             .controlSize(.small)
             .padding(10)
         }
         .frame(width: 240)
+    }
+
+    @ViewBuilder
+    private func layerControls(_ index: Int) -> some View {
+        let sliders: [(String, WritableKeyPath<InputLayer, Float>, ClosedRange<Float>)] = [
+            ("angle", \.angle, InputLayer.angleRange),
+            ("x", \.x, InputLayer.positionRange),
+            ("y", \.y, InputLayer.positionRange),
+            ("scale", \.scale, InputLayer.scaleRange),
+            ("spotlight", \.spotlight, InputLayer.spotlightRange),
+            ("spotlight margin", \.spotlightMargin, InputLayer.spotlightMarginRange),
+        ]
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(sliders, id: \.0) { label, keyPath, range in
+                let value = layerBinding(index, keyPath)
+                VStack(alignment: .leading, spacing: 0) {
+                    LabeledContent(label, value: value.wrappedValue.formatted(.number.precision(.significantDigits(3))))
+                    Slider(value: value, in: range)
+                }
+            }
+            Toggle("use camera", isOn: layerBinding(index, \.useCamera))
+            Toggle("active", isOn: layerBinding(index, \.active))
+        }
+        .padding(.leading, 4)
+    }
+
+    private func layerBinding<Value>(_ index: Int, _ keyPath: WritableKeyPath<InputLayer, Value>) -> Binding<Value> {
+        Binding(
+            get: { parameters.inputs[index][keyPath: keyPath] },
+            set: { parameters.inputs[index][keyPath: keyPath] = $0 })
     }
 
     private func binding<Value>(_ keyPath: ReferenceWritableKeyPath<Parameters, Value>) -> Binding<Value> {

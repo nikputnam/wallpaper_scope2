@@ -42,15 +42,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 final class AppModel {
     let parameters = Parameters()
     let renderer: Renderer?
+    let camera: Camera?
     var message: String?
 
     init() {
+        // Launched from a terminal, so the log should appear as it happens even when piped.
+        setvbuf(stdout, nil, _IOLBF, 0)
         do {
-            renderer = try Renderer(parameters: parameters)
+            let renderer = try Renderer(parameters: parameters)
+            let camera = Camera(device: renderer.device)
+            renderer.cameraFrame = { camera.latestTexture() }
+            self.renderer = renderer
+            self.camera = camera
         } catch {
             renderer = nil
+            camera = nil
             message = "Could not start the renderer: \(error)"
         }
+        startCamera()
+    }
+
+    private func startCamera() {
+        print("camera access: \(Camera.authorization)")
+        camera?.start { state in
+            print("camera: \(state)")
+            Task { @MainActor [weak self] in
+                switch state {
+                case .denied:
+                    self?.message =
+                        "No camera access, showing the test pattern instead. Allow it in System Settings > Privacy & Security > Camera."
+                case .noDevice: self?.message = "No camera found, showing the test pattern instead."
+                case .failed(let reason): self?.message = "Camera failed (\(reason)), showing the test pattern instead."
+                case .idle, .running: break
+                }
+            }
+        }
+    }
+
+    /// Dropped files: images go to the input layers in order.
+    func open(_ urls: [URL]) -> Bool {
+        guard let renderer else { return false }
+        let rejected = renderer.loadImages(urls)
+        if !rejected.isEmpty {
+            message = "Could not use: " + rejected.map(\.lastPathComponent).joined(separator: ", ")
+        }
+        return rejected.count < urls.count
     }
 
     func reloadShaders() {

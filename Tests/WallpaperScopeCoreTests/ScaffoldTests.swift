@@ -27,6 +27,15 @@ import Testing
         #expect(MemoryLayout<DisplayUniforms>.offset(of: \.padding) == 16)
         #expect(MemoryLayout<DisplayUniforms>.offset(of: \.copies) == 20)
     }
+
+    @Test func inputUniformsMatchMetalLayout() {
+        #expect(MemoryLayout<InputUniforms>.stride == 56)
+        #expect(MemoryLayout<InputUniforms>.offset(of: \.frameSize) == 8)
+        #expect(MemoryLayout<InputUniforms>.offset(of: \.texScale) == 16)
+        #expect(MemoryLayout<InputUniforms>.offset(of: \.texOrigin) == 24)
+        #expect(MemoryLayout<InputUniforms>.offset(of: \.width) == 32)
+        #expect(MemoryLayout<InputUniforms>.offset(of: \.w) == 52)
+    }
 }
 
 @MainActor
@@ -90,6 +99,8 @@ import Testing
     @Test func passthroughIsPixelExact() throws {
         let renderer = try Renderer(parameters: Parameters())
         renderer.bypassSymmetry = true
+        renderer.inputOverride = renderer.makeTexture(
+            rgba: TestPattern.pixels(width: width, height: height), width: width, height: height)
         let output = renderer.renderOffscreen()
         #expect(output == TestPattern.pixels(width: width, height: height))
     }
@@ -97,6 +108,8 @@ import Testing
     @Test func displayShowsTwoCopiesOnWhite() throws {
         let renderer = try Renderer(parameters: Parameters())
         renderer.bypassSymmetry = true
+        renderer.inputOverride = renderer.makeTexture(
+            rgba: TestPattern.pixels(width: width, height: height), width: width, height: height)
         // Canvas at 1:1, so display pixels map straight onto pattern pixels.
         let w = Int(Renderer.canvasSize.width)
         let h = Int(Renderer.canvasSize.height)
@@ -123,6 +136,8 @@ import Testing
     @Test func reloadKeepsRendering() throws {
         let renderer = try Renderer(parameters: Parameters())
         renderer.bypassSymmetry = true
+        renderer.inputOverride = renderer.makeTexture(
+            rgba: TestPattern.pixels(width: width, height: height), width: width, height: height)
         try renderer.reloadShaders()
         #expect(renderer.renderOffscreen() == TestPattern.pixels(width: width, height: height))
     }

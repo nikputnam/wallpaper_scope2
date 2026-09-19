@@ -44,7 +44,10 @@ public final class Renderer: NSObject {
     private let wallpaperTables: TableBuffers
     private let hexagonalTables: TableBuffers
 
-    /// Replaces the placeholder input; must be `width` x `height`.
+    /// Supplies the latest camera frame, if there is one. Layers set to use the
+    /// camera show the test pattern until it does.
+    public var cameraFrame: (() -> MTLTexture?)?
+    /// Replaces the composited input layers outright; must be `width` x `height`.
     public var inputOverride: MTLTexture?
     /// Skips the symmetry pass and shows the composited input as it is.
     public var bypassSymmetry = false
@@ -53,6 +56,9 @@ public final class Renderer: NSObject {
     /// the lattice is locked.
     public private(set) var activeGroup = SymmetryGroup.p1
     public private(set) var lattice = Lattice(e1: SIMD2(1, 0), e2: SIMD2(0, 1), origin: .zero)
+
+    /// Still images loaded into the input layers, by layer index.
+    private var layerImages: [Int: (texture: MTLTexture, imageSize: SIMD2<Float>)] = [:]
 
     private var lockedLatticeType = LatticeType.oblique
     private let startTime = CFAbsoluteTimeGetCurrent()
@@ -134,10 +140,7 @@ public final class Renderer: NSObject {
         updateLattice()
         guard !parameters.paused else { return }
 
-        // Placeholder input: the test pattern stands in for the composited camera/images.
-        encodePass(
-            commandBuffer, label: "inputs", target: filter, pipeline: pipelines.copy,
-            textures: [inputOverride ?? testPattern].compactMap { $0 })
+        encodeInputs(commandBuffer)
 
         guard !bypassSymmetry else {
             encodePass(commandBuffer, label: "symmetry", target: fbo, pipeline: pipelines.copy, textures: [filter])
@@ -173,6 +176,69 @@ public final class Renderer: NSObject {
         }
 
         frameIndex += 1
+    }
+
+    /// Composites the active input layers into `filter`, in order, each through
+    /// imadj. Port of the ImageInput::draw() loop in ofApp::update().
+    private func encodeInputs(_ commandBuffer: MTLCommandBuffer) {
+        if let inputOverride {
+            encodePass(commandBuffer, label: "inputs", target: filter, pipeline: pipelines.copy, textures: [inputOverride])
+            return
+        }
+
+        let frameSize = SIMD2(Float(Self.width), Float(Self.height))
+        let camera = cameraFrame?() ?? testPattern
+        encodePass(commandBuffer, label: "inputs", target: filter, pipeline: pipelines.imadj, textures: []) { encoder in
+            for (index, layer) in parameters.inputs.enumerated() where layer.active {
+                let texture: MTLTexture
+                let source: InputSource
+                if layer.useCamera {
+                    guard let camera else { continue }
+                    texture = camera
+                    source = .camera(
+                        textureSize: SIMD2(Float(camera.width), Float(camera.height)), frameSize: frameSize)
+                } else {
+                    guard let image = layerImages[index] else { continue }
+                    texture = image.texture
+                    source = .image(imageSize: image.imageSize)
+                }
+                var uniforms = InputUniforms(
+                    layer: layer, source: source, frameSize: frameSize, stretched: layer.useCamera)
+                encoder.setFragmentBytes(&uniforms, length: MemoryLayout<InputUniforms>.stride, index: 0)
+                encoder.setFragmentTexture(texture, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
+        }
+    }
+
+    /// Puts a still image into an input layer and switches the layer over to it.
+    public func setImage(_ image: LayerImage, layer index: Int) {
+        guard parameters.inputs.indices.contains(index),
+            let texture = makeTexture(rgba: image.pixels, width: Self.width, height: Self.height)
+        else { return }
+        layerImages[index] = (texture, image.imageSize)
+        parameters.inputs[index].useCamera = false
+        parameters.inputs[index].active = true
+    }
+
+    /// Loads dropped image files into the layers, first file to the first layer, as
+    /// ofApp::dragEvent() did. Returns the files it could not use.
+    @discardableResult
+    public func loadImages(_ urls: [URL]) -> [URL] {
+        var rejected: [URL] = []
+        var index = 0
+        for url in urls {
+            guard index < parameters.inputs.count else { break }
+            guard ImageLoader.supportedExtensions.contains(url.pathExtension.lowercased()),
+                let image = try? ImageLoader.load(url, frameWidth: Self.width, frameHeight: Self.height)
+            else {
+                rejected.append(url)
+                continue
+            }
+            setImage(image, layer: index)
+            index += 1
+        }
+        return rejected
     }
 
     /// Two shaders cover the 17 groups: one for the hexagonal lattice, one for the rest.
@@ -376,7 +442,10 @@ public final class Renderer: NSObject {
                 encoder.setFragmentTexture(texture, index: index)
             }
             configure(encoder)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            // A pass given no textures does its own drawing in `configure`.
+            if !textures.isEmpty {
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
         }
         encoder.endEncoding()
     }
@@ -411,6 +480,7 @@ private struct Pipelines {
     let copy: MTLRenderPipelineState
     let wallpaper: MTLRenderPipelineState
     let hexagonal: MTLRenderPipelineState
+    let imadj: MTLRenderPipelineState
     let lumaScale: MTLRenderPipelineState
     let lumaHistogram: MTLComputePipelineState
     let lumaThresholds: MTLComputePipelineState
@@ -425,6 +495,9 @@ private struct Pipelines {
         hexagonal = try Self.make(
             try shaders.makeLibrary(file: "Hexagonal.metal"),
             fragment: "hexagonal_fragment", format: Renderer.offscreenFormat)
+
+        imadj = try Self.make(
+            try shaders.makeLibrary(file: "ImAdj.metal"), fragment: "imadj_fragment", format: Renderer.offscreenFormat)
 
         let luma = try shaders.makeLibrary(file: "LumaScale.metal")
         lumaScale = try Self.make(luma, fragment: "luma_scale_fragment", format: Renderer.offscreenFormat)

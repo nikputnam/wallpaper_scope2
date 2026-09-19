@@ -44,6 +44,9 @@ public final class Renderer: NSObject {
     private let wallpaperTables: TableBuffers
     private let hexagonalTables: TableBuffers
 
+    /// Called on the main thread at the start of every displayed frame, before
+    /// anything is read from `parameters`: the place to apply queued MIDI.
+    public var beforeFrame: (() -> Void)?
     /// Supplies the latest camera frame, if there is one. Layers set to use the
     /// camera show the test pattern until it does.
     public var cameraFrame: (() -> MTLTexture?)?
@@ -110,6 +113,23 @@ public final class Renderer: NSObject {
             rgba: TestPattern.pixels(width: Self.width, height: Self.height), width: Self.width, height: Self.height)
         updateLattice()
         clearFeedback()
+    }
+
+    /// Restarts the loop from the pattern as displayed (what the OF app did when the
+    /// MIDI knob changed the symmetry group).
+    public func copyPatternToFeedback() {
+        guard let commandBuffer = queue.makeCommandBuffer() else { return }
+        encodePass(commandBuffer, label: "feedback", target: feedback, pipeline: pipelines.copy, textures: [fbo])
+        commandBuffer.commit()
+    }
+
+    /// Restores a saved lattice and freezes it. Port of the end of ofApp::loadLattice().
+    public func lockLattice(_ saved: LatticeFile) {
+        lattice = Lattice(e1: saved.e1, e2: saved.e2, origin: lattice.origin)
+        activeGroup = saved.group
+        lockedLatticeType = saved.group.latticeType
+        parameters.symmetryID = saved.group.rawValue
+        parameters.latticeLock = true
     }
 
     /// Empties the feedback loop. The OF app had two flavours: transparent (MIDI
@@ -564,6 +584,7 @@ extension Renderer: MTKViewDelegate {
     public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     public func draw(in view: MTKView) {
+        beforeFrame?()
         guard
             let descriptor = view.currentRenderPassDescriptor,
             let drawable = view.currentDrawable,

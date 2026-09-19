@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-public enum ControlMode: Sendable {
+public enum ControlMode: Sendable, Hashable {
     case cone, lattice, input
 }
 
@@ -60,6 +60,13 @@ public final class Parameters {
     public var autoBrightness = true
     public var controlMode = ControlMode.lattice
 
+    // The 3D vessel, driven only from MIDI in cone mode (c10...c14 in ofApp.cpp).
+    public var coneRadius: Float = 1
+    public var coneHeight: Float = 1
+    public var coneFlare: Float = 0.7
+    public var coneTextureSpan: Float = 0.7
+    public var coneRotation: Float = 0
+
     public var inputs: [InputLayer]
 
     public init() {
@@ -112,6 +119,15 @@ public final class Parameters {
         ToggleSpec(label: "lattice lock", keyPath: \.latticeLock),
         ToggleSpec(label: "infinite range", keyPath: \.infiniteRange),
     ]
+
+    /// Sets a float parameter from a normalised 0...1 controller position, over the
+    /// range of its slider.
+    public func setNormalized(_ keyPath: ReferenceWritableKeyPath<Parameters, Float>, _ t: Float) {
+        guard let spec = Self.floatSpecs.first(where: { $0.keyPath == keyPath }) else {
+            preconditionFailure("no slider range for \(keyPath)")
+        }
+        set(spec, normalized: t)
+    }
 
     /// Sets a float parameter from a normalised 0...1 controller position.
     public func set(_ spec: FloatSpec, normalized t: Float) {

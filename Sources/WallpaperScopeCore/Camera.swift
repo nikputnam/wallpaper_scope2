@@ -50,12 +50,26 @@ public final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         lock.withLock { recent.last.flatMap(CVMetalTextureGetTexture) }
     }
 
-    /// Asks for permission if needed, then starts capturing. `onStateChange` is
+    public struct Device: Identifiable, Hashable, Sendable {
+        public let id: String
+        public let name: String
+    }
+
+    /// Cameras that can be chosen from, including external and Continuity ones.
+    public static var devices: [Device] {
+        AVCaptureDevice.DiscoverySession(
+            deviceTypes: [.builtInWideAngleCamera, .external, .continuityCamera],
+            mediaType: .video, position: .unspecified
+        ).devices.map { Device(id: $0.uniqueID, name: $0.localizedName) }
+    }
+
+    /// Asks for permission if needed, then starts capturing from the given camera,
+    /// or the system default. Calling it again switches camera. `onStateChange` is
     /// called on an arbitrary queue.
-    public func start(onStateChange: @escaping @Sendable (State) -> Void) {
+    public func start(deviceID: String? = nil, onStateChange: @escaping @Sendable (State) -> Void) {
         let begin: @Sendable (Bool) -> Void = { [self] granted in
             guard granted else { return set(.denied, onStateChange) }
-            sessionQueue.async { [self] in set(configureAndRun(), onStateChange) }
+            sessionQueue.async { [self] in set(configureAndRun(deviceID), onStateChange) }
         }
         switch AVCaptureDevice.authorizationStatus(for: .video) {
         case .authorized: begin(true)
@@ -75,8 +89,9 @@ public final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
         onStateChange(state)
     }
 
-    private func configureAndRun() -> State {
-        guard let device = AVCaptureDevice.default(for: .video) else { return .noDevice }
+    private func configureAndRun(_ deviceID: String?) -> State {
+        let chosen = deviceID.flatMap { AVCaptureDevice(uniqueID: $0) } ?? AVCaptureDevice.default(for: .video)
+        guard let device = chosen else { return .noDevice }
         do {
             let input = try AVCaptureDeviceInput(device: device)
             let output = AVCaptureVideoDataOutput()
@@ -88,6 +103,8 @@ public final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             output.setSampleBufferDelegate(self, queue: frameQueue)
 
             session.beginConfiguration()
+            session.inputs.forEach(session.removeInput)
+            session.outputs.forEach(session.removeOutput)
             if session.canSetSessionPreset(.vga640x480) { session.sessionPreset = .vga640x480 }
             guard session.canAddInput(input), session.canAddOutput(output) else {
                 session.commitConfiguration()
@@ -96,7 +113,7 @@ public final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
             session.addInput(input)
             session.addOutput(output)
             session.commitConfiguration()
-            session.startRunning()
+            if !session.isRunning { session.startRunning() }
             return .running(device.localizedName)
         } catch {
             return .failed(error.localizedDescription)

@@ -9,13 +9,14 @@ struct ContentView: View {
         HStack(spacing: 0) {
             pattern
             Divider()
-            ControlsView(parameters: model.parameters) { model.renderer?.clearFeedback() }
+            ControlsView(model: model)
         }
         .frame(minWidth: 720, minHeight: 300)
     }
 
     private var pattern: some View {
         ZStack(alignment: .bottomLeading) {
+            groupLabel
             if let renderer = model.renderer {
                 MetalView(renderer: renderer)
                     .dropDestination(for: URL.self) { urls, _ in model.open(urls) }
@@ -32,6 +33,22 @@ struct ContentView: View {
                     .padding(8)
             }
         }
+    }
+}
+
+extension ContentView {
+    /// ofDrawBitmapStringHighlight(symmetryGroupLabel[...], 20, 20)
+    private var groupLabel: some View {
+        Text(model.activeGroup.label)
+            .font(.system(.body, design: .monospaced).bold())
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(.black)
+            .foregroundStyle(.white)
+            .padding(10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .zIndex(1)
+            .allowsHitTesting(false)
     }
 }
 

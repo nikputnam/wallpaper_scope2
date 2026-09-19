@@ -43,7 +43,17 @@ final class AppModel {
     let parameters = Parameters()
     let renderer: Renderer?
     let camera: Camera?
+    let midi = MidiInput()
     var message: String?
+
+    /// The group being drawn, which trails the stepper while the lattice is locked.
+    private(set) var activeGroup = SymmetryGroup.p1
+    private(set) var cameras = Camera.devices
+    var cameraID: String? {
+        didSet { if cameraID != oldValue { startCamera() } }
+    }
+
+    private var keyMonitor: Any?
 
     init() {
         // Launched from a terminal, so the log should appear as it happens even when piped.
@@ -59,33 +69,84 @@ final class AppModel {
             camera = nil
             message = "Could not start the renderer: \(error)"
         }
+
+        renderer?.beforeFrame = { [weak self] in self?.beforeFrame() }
         startCamera()
+        if !midi.start() { print("midi: CoreMIDI unavailable") }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            MainActor.assumeIsolated { self?.handle(event) == true } ? nil : event
+        }
     }
+
+    // MARK: Controls
+
+    /// Once per displayed frame, before the renderer reads the parameters.
+    private func beforeFrame() {
+        for change in midi.drain() {
+            perform(MidiMap.apply(control: change.control, value: change.value, to: parameters))
+        }
+        if let renderer, renderer.activeGroup != activeGroup { activeGroup = renderer.activeGroup }
+    }
+
+    /// Plain keys only, and not while typing into a text field.
+    private func handle(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+            !(event.window?.firstResponder is NSText),
+            let key = event.charactersIgnoringModifiers?.lowercased().first,
+            let actions = KeyMap.apply(key: key, to: parameters)
+        else { return false }
+        perform(actions)
+        return true
+    }
+
+    func perform(_ actions: [ControlAction]) {
+        for action in actions {
+            switch action {
+            case .clearFeedback(let opaque): renderer?.clearFeedback(opaque: opaque)
+            case .copyPatternToFeedback: renderer?.copyPatternToFeedback()
+            case .reloadShaders: reloadShaders()
+            case .grabScreen: message = "Screen grab is not ported yet."
+            }
+        }
+    }
+
+    // MARK: Camera
 
     private func startCamera() {
         print("camera access: \(Camera.authorization)")
-        camera?.start { state in
+        camera?.start(deviceID: cameraID) { state in
             print("camera: \(state)")
             Task { @MainActor [weak self] in
+                guard let self else { return }
+                cameras = Camera.devices
                 switch state {
                 case .denied:
-                    self?.message =
+                    message =
                         "No camera access, showing the test pattern instead. Allow it in System Settings > Privacy & Security > Camera."
-                case .noDevice: self?.message = "No camera found, showing the test pattern instead."
-                case .failed(let reason): self?.message = "Camera failed (\(reason)), showing the test pattern instead."
+                case .noDevice: message = "No camera found, showing the test pattern instead."
+                case .failed(let reason): message = "Camera failed (\(reason)), showing the test pattern instead."
                 case .idle, .running: break
                 }
             }
         }
     }
 
-    /// Dropped files: images go to the input layers in order.
+    // MARK: Files
+
+    /// Dropped files: images fill the input layers in order, and a lattice file
+    /// saved with a screen grab restores and locks that grab's lattice.
     func open(_ urls: [URL]) -> Bool {
         guard let renderer else { return false }
-        let rejected = renderer.loadImages(urls)
-        if !rejected.isEmpty {
-            message = "Could not use: " + rejected.map(\.lastPathComponent).joined(separator: ", ")
+        let lattices = urls.filter { LatticeFile.extensions.contains($0.pathExtension.lowercased()) }
+        var rejected = renderer.loadImages(urls.filter { !lattices.contains($0) })
+        for url in lattices {
+            if let saved = LatticeFile(contentsOf: url) {
+                renderer.lockLattice(saved)
+            } else {
+                rejected.append(url)
+            }
         }
+        message = rejected.isEmpty ? nil : "Could not use: " + rejected.map(\.lastPathComponent).joined(separator: ", ")
         return rejected.count < urls.count
     }
 

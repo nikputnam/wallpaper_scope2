@@ -3,8 +3,8 @@ import WallpaperScopeCore
 
 /// The ofxGui panel: one control per entry in the Parameters spec tables.
 struct ControlsView: View {
-    let parameters: Parameters
-    let clearFeedback: () -> Void
+    @Bindable var model: AppModel
+    private var parameters: Parameters { model.parameters }
 
     var body: some View {
         ScrollView {
@@ -12,9 +12,19 @@ struct ControlsView: View {
                 HStack {
                     Toggle("pause", isOn: binding(\.paused))
                     Spacer()
-                    Button("Clear Feedback", action: clearFeedback)
+                    Button("Clear Feedback") { model.perform([.clearFeedback(opaque: false)]) }
                 }
                 Toggle("auto brightness", isOn: binding(\.autoBrightness))
+                Picker("MIDI controls", selection: binding(\.controlMode)) {
+                    Text("lattice").tag(ControlMode.lattice)
+                    Text("input").tag(ControlMode.input)
+                    Text("cone").tag(ControlMode.cone)
+                }
+                .pickerStyle(.segmented)
+                Picker("camera", selection: $model.cameraID) {
+                    Text("default").tag(String?.none)
+                    ForEach(model.cameras) { Text($0.name).tag(String?.some($0.id)) }
+                }
                 Divider()
                 ForEach(Parameters.intSpecs, id: \.label) { spec in
                     let value = binding(spec.keyPath)
@@ -38,6 +48,16 @@ struct ControlsView: View {
                 ForEach(parameters.inputs.indices, id: \.self) { index in
                     DisclosureGroup("img\(index)") { layerControls(index) }
                 }
+                Divider()
+                Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 2) {
+                    ForEach(KeyMap.help, id: \.key) { entry in
+                        GridRow {
+                            Text(entry.key).monospaced()
+                            Text(entry.action)
+                        }
+                    }
+                }
+                .foregroundStyle(.secondary)
             }
             .font(.caption)
             .controlSize(.small)

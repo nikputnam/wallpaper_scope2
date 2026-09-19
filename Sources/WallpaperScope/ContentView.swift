@@ -6,6 +6,15 @@ struct ContentView: View {
     let model: AppModel
 
     var body: some View {
+        HStack(spacing: 0) {
+            pattern
+            Divider()
+            ControlsView(parameters: model.parameters)
+        }
+        .frame(minWidth: 720, minHeight: 300)
+    }
+
+    private var pattern: some View {
         ZStack(alignment: .bottomLeading) {
             if let renderer = model.renderer {
                 MetalView(renderer: renderer)
@@ -22,7 +31,6 @@ struct ContentView: View {
                     .padding(8)
             }
         }
-        .frame(minWidth: 480, minHeight: 200)
     }
 }
 

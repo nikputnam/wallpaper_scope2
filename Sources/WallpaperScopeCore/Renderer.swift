@@ -38,10 +38,25 @@ public final class Renderer: NSObject {
 
     private let queue: MTLCommandQueue
     private let shaders: ShaderLibrary
-    private let testPattern: MTLTexture
+    private var testPattern: MTLTexture?
 
     private var passes: MTLLibrary
     private var copyPipeline: MTLRenderPipelineState
+    private var wallpaperPipeline: MTLRenderPipelineState
+    private let wallpaperTables: TableBuffers
+
+    /// Replaces the placeholder input; must be `width` x `height`.
+    public var inputOverride: MTLTexture?
+    /// Skips the symmetry pass and shows the composited input as it is.
+    public var bypassSymmetry = false
+
+    /// The group and lattice actually being drawn. These trail the sliders while
+    /// the lattice is locked.
+    public private(set) var activeGroup = SymmetryGroup.p1
+    public private(set) var lattice = Lattice(e1: SIMD2(1, 0), e2: SIMD2(0, 1), origin: .zero)
+
+    private var lockedLatticeType = LatticeType.oblique
+    private let startTime = CFAbsoluteTimeGetCurrent()
     private var displayPipelines: [MTLPixelFormat: MTLRenderPipelineState] = [:]
 
     private var frameIndex = 0
@@ -58,13 +73,19 @@ public final class Renderer: NSObject {
         fbo = try Self.makeTarget(device, label: "fbo")
         feedback = try Self.makeTarget(device, label: "feedback")
 
-        guard let testPattern = TestPattern.makeTexture(device: device, width: Self.width, height: Self.height)
-        else { throw Error.cannotAllocate("test pattern") }
-        self.testPattern = testPattern
 
         passes = try shaders.makeLibrary(file: "Passes.metal")
         copyPipeline = try Self.makePipeline(device, passes, fragment: "copy_fragment", format: Self.offscreenFormat)
+        wallpaperPipeline = try Self.makePipeline(
+            device, try shaders.makeLibrary(file: "Wallpaper.metal"),
+            fragment: "wallpaper_fragment", format: Self.offscreenFormat)
+        wallpaperTables = try TableBuffers(device, .wallpaper)
         super.init()
+
+        testPattern = makeTexture(
+            rgba: TestPattern.pixels(width: Self.width, height: Self.height), width: Self.width, height: Self.height)
+        updateLattice()
+        clear(feedback)
     }
 
     /// Recompiles every shader from source. On failure the running pipelines are
@@ -72,9 +93,13 @@ public final class Renderer: NSObject {
     public func reloadShaders() throws {
         let passes = try shaders.makeLibrary(file: "Passes.metal")
         let copyPipeline = try Self.makePipeline(device, passes, fragment: "copy_fragment", format: Self.offscreenFormat)
+        let wallpaperPipeline = try Self.makePipeline(
+            device, try shaders.makeLibrary(file: "Wallpaper.metal"),
+            fragment: "wallpaper_fragment", format: Self.offscreenFormat)
 
         self.passes = passes
         self.copyPipeline = copyPipeline
+        self.wallpaperPipeline = wallpaperPipeline
         displayPipelines.removeAll()
     }
 
@@ -82,10 +107,50 @@ public final class Renderer: NSObject {
 
     /// Encodes the offscreen part of a frame, ending with the pattern in `fbo`.
     public func encodeFrame(into commandBuffer: MTLCommandBuffer) {
+        updateLattice()
+
         // Placeholder input: the test pattern stands in for the composited camera/images.
-        encodePass(commandBuffer, label: "inputs", target: filter, pipeline: copyPipeline, textures: [testPattern])
-        // Placeholder for the symmetry pass.
-        encodePass(commandBuffer, label: "symmetry", target: fbo, pipeline: copyPipeline, textures: [filter])
+        encodePass(
+            commandBuffer, label: "inputs", target: filter, pipeline: copyPipeline,
+            textures: [inputOverride ?? testPattern].compactMap { $0 })
+
+        guard !bypassSymmetry, activeGroup.latticeType != .hexagonal else {
+            // (Hexagonal.metal is not ported yet, so those groups show the input too.)
+            encodePass(commandBuffer, label: "symmetry", target: fbo, pipeline: copyPipeline, textures: [filter])
+            return
+        }
+
+        var uniforms = Uniforms(
+            parameters: parameters, lattice: lattice, group: activeGroup,
+            elapsed: Float(CFAbsoluteTimeGetCurrent() - startTime),
+            width: Self.width, height: Self.height)
+        encodePass(
+            commandBuffer, label: "symmetry", target: fbo, pipeline: wallpaperPipeline,
+            textures: [filter, feedback]
+        ) { encoder in
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+            wallpaperTables.bind(to: encoder)
+        }
+    }
+
+    /// The lattice-lock logic from ofApp::update(). Unlocked, the lattice and group
+    /// follow the sliders. Locked, the basis is frozen and the group may only change
+    /// to one the frozen lattice can still carry.
+    private func updateLattice() {
+        let requested = SymmetryGroup(rawValue: parameters.symmetryID) ?? activeGroup
+        if !parameters.latticeLock {
+            lattice = Lattice.make(
+                group: requested, scale: parameters.latticeScale,
+                aspectRatio: parameters.latticeAspectRatio,
+                rotation: parameters.latticeRotation, angle: parameters.latticeAngle,
+                width: Float(Self.width), height: Float(Self.height))
+            activeGroup = requested
+            lockedLatticeType = requested.latticeType
+        } else if requested != activeGroup,
+            lockedLatticeType.compatibleTypes.contains(requested.latticeType)
+        {
+            activeGroup = requested
+        }
     }
 
     /// Encodes the presentation of `fbo` into an arbitrary colour attachment.
@@ -141,6 +206,22 @@ public final class Renderer: NSObject {
         return readPixels(target)
     }
 
+    /// An RGBA8 texture (row 0 at the top) usable as `inputOverride`.
+    public func makeTexture(rgba: [UInt8], width: Int, height: Int) -> MTLTexture? {
+        precondition(rgba.count == width * height * 4)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+        descriptor.usage = .shaderRead
+        descriptor.storageMode = device.hasUnifiedMemory ? .shared : .managed
+        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
+        rgba.withUnsafeBytes { bytes in
+            texture.replace(
+                region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
+                withBytes: bytes.baseAddress!, bytesPerRow: width * 4)
+        }
+        return texture
+    }
+
     /// Copies a texture back to the CPU. Blocks until the GPU is done.
     public func readPixels(_ texture: MTLTexture) -> [UInt8] {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
@@ -169,9 +250,17 @@ public final class Renderer: NSObject {
 
     // MARK: Helpers
 
+    private func clear(_ texture: MTLTexture) {
+        guard let commandBuffer = queue.makeCommandBuffer() else { return }
+        encodePass(commandBuffer, label: "clear", target: texture, pipeline: nil, textures: [])
+        commandBuffer.commit()
+    }
+
+    /// One fullscreen pass into `target`. With no pipeline it only clears.
     private func encodePass(
         _ commandBuffer: MTLCommandBuffer, label: String, target: MTLTexture,
-        pipeline: MTLRenderPipelineState, textures: [MTLTexture]
+        pipeline: MTLRenderPipelineState?, textures: [MTLTexture],
+        configure: (MTLRenderCommandEncoder) -> Void = { _ in }
     ) {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
@@ -182,11 +271,14 @@ public final class Renderer: NSObject {
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
         encoder.label = label
-        encoder.setRenderPipelineState(pipeline)
-        for (index, texture) in textures.enumerated() {
-            encoder.setFragmentTexture(texture, index: index)
+        if let pipeline {
+            encoder.setRenderPipelineState(pipeline)
+            for (index, texture) in textures.enumerated() {
+                encoder.setFragmentTexture(texture, index: index)
+            }
+            configure(encoder)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         }
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
     }
 
@@ -218,6 +310,34 @@ public final class Renderer: NSObject {
         descriptor.fragmentFunction = try library.function(named: fragment)
         descriptor.colorAttachments[0].pixelFormat = format
         return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+}
+
+// MARK: - Symmetry table buffers
+
+/// A SymmetryTables uploaded for a symmetry shader; buffer indices 1...5 match the
+/// fragment function's arguments.
+private struct TableBuffers {
+    let buffers: [MTLBuffer]
+
+    @MainActor
+    init(_ device: MTLDevice, _ tables: SymmetryTables) throws {
+        func make<T>(_ values: [T]) throws -> MTLBuffer {
+            let length = MemoryLayout<T>.stride * values.count
+            guard let buffer = values.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: length) })
+            else { throw Renderer.Error.cannotAllocate("symmetry tables") }
+            return buffer
+        }
+        buffers = [
+            try make(tables.tD), try make(tables.tDinverse),
+            try make(tables.sectors), try make(tables.domains), try make(tables.domain),
+        ]
+    }
+
+    func bind(to encoder: MTLRenderCommandEncoder) {
+        for (offset, buffer) in buffers.enumerated() {
+            encoder.setFragmentBuffer(buffer, offset: 0, index: 1 + offset)
+        }
     }
 }
 

@@ -75,18 +75,24 @@ import Testing
         let library = try ShaderLibrary(device: device, directory: ShaderLibrary.bundledDirectory)
             .makeLibrary(file: "Passes.metal")
         #expect(Set(library.functionNames) == ["fullscreen_vertex", "copy_fragment", "display_fragment"])
+
+        let wallpaper = try ShaderLibrary(device: device, directory: ShaderLibrary.bundledDirectory)
+            .makeLibrary(file: "Wallpaper.metal")
+        #expect(wallpaper.functionNames.contains("wallpaper_fragment"))
     }
 
     /// With pixel coordinates sampled at pixel centres, two copy passes must
     /// reproduce the input exactly: no flip, no half-pixel shift, no colour change.
     @Test func passthroughIsPixelExact() throws {
         let renderer = try Renderer(parameters: Parameters())
+        renderer.bypassSymmetry = true
         let output = renderer.renderOffscreen()
         #expect(output == TestPattern.pixels(width: width, height: height))
     }
 
     @Test func displayShowsTwoCopiesOnWhite() throws {
         let renderer = try Renderer(parameters: Parameters())
+        renderer.bypassSymmetry = true
         // Canvas at 1:1, so display pixels map straight onto pattern pixels.
         let w = Int(Renderer.canvasSize.width)
         let h = Int(Renderer.canvasSize.height)
@@ -112,6 +118,7 @@ import Testing
 
     @Test func reloadKeepsRendering() throws {
         let renderer = try Renderer(parameters: Parameters())
+        renderer.bypassSymmetry = true
         try renderer.reloadShaders()
         #expect(renderer.renderOffscreen() == TestPattern.pixels(width: width, height: height))
     }

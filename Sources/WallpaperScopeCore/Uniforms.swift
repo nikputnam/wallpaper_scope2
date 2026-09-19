@@ -33,6 +33,46 @@ public struct Uniforms {
     public var rangeMode: Int32 = 0
 
     public init() {}
+
+    /// Port of ofApp::setUniforms().
+    @MainActor
+    public init(
+        parameters: Parameters, lattice: Lattice, group: SymmetryGroup,
+        elapsed: Float, width: Int, height: Int
+    ) {
+        let unskewM = lattice.unskew
+        let skewM = lattice.skew
+        unskew = SIMD4(lowHalf: unskewM.columns.0, highHalf: unskewM.columns.1)
+        skew = SIMD4(lowHalf: skewM.columns.0, highHalf: skewM.columns.1)
+
+        origin = lattice.origin
+        e1 = lattice.e1
+        e2 = lattice.e2
+
+        self.width = Float(width)
+        self.height = Float(height)
+        time = elapsed * 0.1
+        offset = time * 20
+
+        // The sliders are logarithmic.
+        mixF = 1 - exp(parameters.logMix)
+        hueShift = parameters.hueShift
+        saturationBoost = exp(parameters.logSaturationBoost)
+        let b = parameters.logBrightnessBoost
+        brightnessBoost = b >= 0 ? exp(b) - 1 : 1 - exp(-b)
+        valueB = parameters.valueB
+        valueM = parameters.valueM
+        weightRange = parameters.weightRange
+
+        checkerboard = parameters.checkerboard ? 1 : 0
+        intrainversion = parameters.intrainversion ? 1 : 0
+        // The post_* effects are applied by a separate pass, not the main one.
+        postCheckerboard = 0
+        postIntrainversion = 0
+        latticeRange = Int32(parameters.latticeRange)
+        symmetryID = Int32(group.rawValue)
+        rangeMode = parameters.infiniteRange ? 1 : 0
+    }
 }
 
 /// Mirrors `struct DisplayUniforms` in Shaders/Passes.metal.

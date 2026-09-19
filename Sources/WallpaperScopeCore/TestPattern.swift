@@ -1,5 +1,3 @@
-import Metal
-
 /// A deliberately asymmetric image (gradient, grid and a big "F") so that flips,
 /// rotations and wrap seams are obvious by eye. Stands in for the camera until the
 /// real inputs exist, and is the fixed input for render tests.
@@ -38,20 +36,5 @@ public enum TestPattern {
             }
         }
         return data
-    }
-
-    public static func makeTexture(device: MTLDevice, width: Int, height: Int) -> MTLTexture? {
-        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
-        descriptor.usage = .shaderRead
-        descriptor.storageMode = device.hasUnifiedMemory ? .shared : .managed
-        guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
-
-        pixels(width: width, height: height).withUnsafeBytes { bytes in
-            texture.replace(
-                region: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0,
-                withBytes: bytes.baseAddress!, bytesPerRow: width * 4)
-        }
-        return texture
     }
 }

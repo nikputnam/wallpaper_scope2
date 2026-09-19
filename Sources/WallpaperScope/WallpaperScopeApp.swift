@@ -12,7 +12,7 @@ struct WallpaperScopeApp: App {
             ContentView(model: model)
         }
         .defaultSize(
-            width: Renderer.canvasSize.width / 2,
+            width: Renderer.canvasSize.width / 2 + 240,
             height: Renderer.canvasSize.height / 2
         )
         .commands {

@@ -9,7 +9,7 @@ struct ContentView: View {
         HStack(spacing: 0) {
             pattern
             Divider()
-            ControlsView(parameters: model.parameters)
+            ControlsView(parameters: model.parameters) { model.renderer?.clearFeedback() }
         }
         .frame(minWidth: 720, minHeight: 300)
     }

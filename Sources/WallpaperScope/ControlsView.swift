@@ -4,10 +4,18 @@ import WallpaperScopeCore
 /// The ofxGui panel: one control per entry in the Parameters spec tables.
 struct ControlsView: View {
     let parameters: Parameters
+    let clearFeedback: () -> Void
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Toggle("pause", isOn: binding(\.paused))
+                    Spacer()
+                    Button("Clear Feedback", action: clearFeedback)
+                }
+                Toggle("auto brightness", isOn: binding(\.autoBrightness))
+                Divider()
                 ForEach(Parameters.intSpecs, id: \.label) { spec in
                     let value = binding(spec.keyPath)
                     Stepper(value: value, in: spec.range) {

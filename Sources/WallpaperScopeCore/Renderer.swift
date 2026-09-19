@@ -58,7 +58,22 @@ public final class Renderer: NSObject {
     private let startTime = CFAbsoluteTimeGetCurrent()
     private var displayPipelines: [MTLPixelFormat: MTLRenderPipelineState] = [:]
 
-    private var frameIndex = 0
+    private var reportedDisplayError = false
+
+    /// Frames rendered (not counting paused ones); framenr in the OF app.
+    public private(set) var frameIndex = 0
+
+    /// Luma histogram of the latest frame and the auto-brightness levels cut from
+    /// it, both written by the GPU.
+    private let histogramBins: MTLBuffer
+    private let lumaThresholds: MTLBuffer
+
+    /// The auto-brightness levels used for the latest frame. Only meaningful once
+    /// that frame has finished on the GPU.
+    public var latestLumaThresholds: (low: Float, high: Float) {
+        let values = lumaThresholds.contents().bindMemory(to: Float.self, capacity: 2)
+        return (values[0], values[1])
+    }
 
     public init(parameters: Parameters, device: MTLDevice? = nil, shaderDirectory: URL? = nil) throws {
         guard let device = device ?? MTLCreateSystemDefaultDevice() else { throw Error.noDevice }
@@ -72,6 +87,13 @@ public final class Renderer: NSObject {
         fbo = try Self.makeTarget(device, label: "fbo")
         feedback = try Self.makeTarget(device, label: "feedback")
 
+        guard
+            let bins = device.makeBuffer(
+                length: (LumaHistogram.binCount + 1) * MemoryLayout<UInt32>.stride, options: .storageModeShared),
+            let thresholds = device.makeBuffer(length: 2 * MemoryLayout<Float>.stride, options: .storageModeShared)
+        else { throw Error.cannotAllocate("histogram") }
+        histogramBins = bins
+        lumaThresholds = thresholds
 
         pipelines = try Pipelines(shaders)
         wallpaperTables = try TableBuffers(device, .wallpaper)
@@ -81,7 +103,17 @@ public final class Renderer: NSObject {
         testPattern = makeTexture(
             rgba: TestPattern.pixels(width: Self.width, height: Self.height), width: Self.width, height: Self.height)
         updateLattice()
-        clear(feedback)
+        clearFeedback()
+    }
+
+    /// Empties the feedback loop. The OF app had two flavours: transparent (MIDI
+    /// button) and opaque white ('c' key).
+    public func clearFeedback(opaque: Bool = false) {
+        guard let commandBuffer = queue.makeCommandBuffer() else { return }
+        encodePass(
+            commandBuffer, label: "clear feedback", target: feedback, pipeline: nil, textures: [],
+            clearAlpha: opaque ? 1 : 0)
+        commandBuffer.commit()
     }
 
     /// Recompiles every shader from source. On failure the running pipelines are
@@ -94,8 +126,13 @@ public final class Renderer: NSObject {
     // MARK: Frame
 
     /// Encodes the offscreen part of a frame, ending with the pattern in `fbo`.
+    /// Port of ofApp::update().
+    ///
+    /// Every pass is alpha-blended onto its target, as every draw in the OF app was
+    /// (see Pipelines); the clears are ofClear(255, 255, 255, 0).
     public func encodeFrame(into commandBuffer: MTLCommandBuffer) {
         updateLattice()
+        guard !parameters.paused else { return }
 
         // Placeholder input: the test pattern stands in for the composited camera/images.
         encodePass(
@@ -107,21 +144,96 @@ public final class Renderer: NSObject {
             return
         }
 
-        // Two shaders cover the 17 groups: one for the hexagonal lattice, one for the rest.
-        let hexagonal = activeGroup.latticeType == .hexagonal
-        let tables = hexagonal ? hexagonalTables : wallpaperTables
-
         var uniforms = Uniforms(
             parameters: parameters, lattice: lattice, group: activeGroup,
             elapsed: Float(CFAbsoluteTimeGetCurrent() - startTime),
             width: Self.width, height: Self.height)
+        encodeSymmetryPass(commandBuffer, label: "symmetry", input: filter, uniforms: &uniforms, clear: true)
+
+        // Feed the result back for the next frame. The very first frame goes back
+        // as it is; every later one through the brightness levelling. (In the OF
+        // app this was a frame counter that looks meant to alternate the two, but
+        // in fact only ever took the plain branch once.)
+        if frameIndex == 0 {
+            encodePass(commandBuffer, label: "feedback", target: feedback, pipeline: pipelines.copy, textures: [fbo])
+        } else {
+            encodeLumaScaledFeedback(commandBuffer)
+        }
+
+        // The post effects are drawn over the finished pattern for display only:
+        // the feedback above was taken before them. They run the symmetry shader
+        // once more over the feedback image, reaching no further than the pixel's own cell.
+        if parameters.postCheckerboard || parameters.postIntrainversion {
+            var post = uniforms
+            post.mixF = 0
+            post.postCheckerboard = parameters.postCheckerboard ? 1 : 0
+            post.postIntrainversion = parameters.postIntrainversion ? 1 : 0
+            post.latticeRange = 0
+            encodeSymmetryPass(commandBuffer, label: "post", input: feedback, uniforms: &post, clear: false)
+        }
+
+        frameIndex += 1
+    }
+
+    /// Two shaders cover the 17 groups: one for the hexagonal lattice, one for the rest.
+    private func encodeSymmetryPass(
+        _ commandBuffer: MTLCommandBuffer, label: String, input: MTLTexture,
+        uniforms: inout Uniforms, clear: Bool
+    ) {
+        let hexagonal = activeGroup.latticeType == .hexagonal
+        let tables = hexagonal ? hexagonalTables : wallpaperTables
         encodePass(
-            commandBuffer, label: "symmetry", target: fbo,
+            commandBuffer, label: label, target: fbo,
             pipeline: hexagonal ? pipelines.hexagonal : pipelines.wallpaper,
-            textures: [filter, feedback]
+            textures: [input, feedback], clear: clear
         ) { encoder in
             encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
             tables.bind(to: encoder)
+        }
+    }
+
+    /// feedback = fbo with its levels stretched so the darkest and brightest 10% of
+    /// the frame clip: this is what keeps the loop from drifting to black or white.
+    /// With auto-brightness off the stretch is still applied, over the full 0...1
+    /// range, which is an S-curve rather than the identity (as in the OF app).
+    private func encodeLumaScaledFeedback(_ commandBuffer: MTLCommandBuffer) {
+        if parameters.autoBrightness {
+            if let blit = commandBuffer.makeBlitCommandEncoder() {
+                blit.fill(buffer: histogramBins, range: 0..<histogramBins.length, value: 0)
+                blit.endEncoding()
+            }
+            if let compute = commandBuffer.makeComputeCommandEncoder() {
+                compute.label = "luma histogram"
+                var sampleCount = UInt32(LumaHistogram.sampleCount(width: Self.width, height: Self.height))
+
+                compute.setComputePipelineState(pipelines.lumaHistogram)
+                compute.setTexture(fbo, index: 0)
+                compute.setBuffer(histogramBins, offset: 0, index: 0)
+                let threads = pipelines.lumaHistogram.threadExecutionWidth
+                compute.dispatchThreads(
+                    MTLSize(width: Int(sampleCount), height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: threads, height: 1, depth: 1))
+
+                compute.setComputePipelineState(pipelines.lumaThresholds)
+                compute.setBuffer(histogramBins, offset: 0, index: 0)
+                compute.setBuffer(lumaThresholds, offset: 0, index: 1)
+                compute.setBytes(&sampleCount, length: MemoryLayout<UInt32>.stride, index: 2)
+                compute.dispatchThreads(
+                    MTLSize(width: 1, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 1, height: 1, depth: 1))
+                compute.endEncoding()
+            }
+        }
+
+        encodePass(
+            commandBuffer, label: "feedback", target: feedback, pipeline: pipelines.lumaScale, textures: [fbo]
+        ) { [self] encoder in
+            if parameters.autoBrightness {
+                encoder.setFragmentBuffer(lumaThresholds, offset: 0, index: 0)
+            } else {
+                var fullRange: (Float, Float) = (0, 1)
+                encoder.setFragmentBytes(&fullRange, length: 2 * MemoryLayout<Float>.stride, index: 0)
+            }
         }
     }
 
@@ -242,23 +354,18 @@ public final class Renderer: NSObject {
 
     // MARK: Helpers
 
-    private func clear(_ texture: MTLTexture) {
-        guard let commandBuffer = queue.makeCommandBuffer() else { return }
-        encodePass(commandBuffer, label: "clear", target: texture, pipeline: nil, textures: [])
-        commandBuffer.commit()
-    }
-
-    /// One fullscreen pass into `target`. With no pipeline it only clears.
+    /// One fullscreen pass into `target`, which is first cleared to white with
+    /// `clearAlpha` unless `clear` is false. With no pipeline it only clears.
     private func encodePass(
         _ commandBuffer: MTLCommandBuffer, label: String, target: MTLTexture,
         pipeline: MTLRenderPipelineState?, textures: [MTLTexture],
+        clear: Bool = true, clearAlpha: Double = 0,
         configure: (MTLRenderCommandEncoder) -> Void = { _ in }
     ) {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
-        pass.colorAttachments[0].loadAction = .clear
-        // ofClear(255, 255, 255, 0)
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 1, blue: 1, alpha: 0)
+        pass.colorAttachments[0].loadAction = clear ? .clear : .load
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 1, green: 1, blue: 1, alpha: clearAlpha)
         pass.colorAttachments[0].storeAction = .store
 
         guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
@@ -276,7 +383,8 @@ public final class Renderer: NSObject {
 
     private func displayPipeline(for format: MTLPixelFormat) throws -> MTLRenderPipelineState {
         if let pipeline = displayPipelines[format] { return pipeline }
-        let pipeline = try Pipelines.make(pipelines.passes, fragment: "display_fragment", format: format)
+        let pipeline = try Pipelines.make(
+            pipelines.passes, fragment: "display_fragment", format: format, blended: false)
         displayPipelines[format] = pipeline
         return pipeline
     }
@@ -303,6 +411,9 @@ private struct Pipelines {
     let copy: MTLRenderPipelineState
     let wallpaper: MTLRenderPipelineState
     let hexagonal: MTLRenderPipelineState
+    let lumaScale: MTLRenderPipelineState
+    let lumaHistogram: MTLComputePipelineState
+    let lumaThresholds: MTLComputePipelineState
 
     @MainActor
     init(_ shaders: ShaderLibrary) throws {
@@ -314,14 +425,34 @@ private struct Pipelines {
         hexagonal = try Self.make(
             try shaders.makeLibrary(file: "Hexagonal.metal"),
             fragment: "hexagonal_fragment", format: Renderer.offscreenFormat)
+
+        let luma = try shaders.makeLibrary(file: "LumaScale.metal")
+        lumaScale = try Self.make(luma, fragment: "luma_scale_fragment", format: Renderer.offscreenFormat)
+        lumaHistogram = try luma.device.makeComputePipelineState(function: try luma.function(named: "luma_histogram"))
+        lumaThresholds = try luma.device.makeComputePipelineState(function: try luma.function(named: "luma_thresholds"))
     }
 
-    static func make(_ library: MTLLibrary, fragment: String, format: MTLPixelFormat) throws -> MTLRenderPipelineState {
+    /// `blended` reproduces ofEnableAlphaBlending(), which the OF app left on for
+    /// everything it drew: glBlendFunc(SRC_ALPHA, ONE_MINUS_SRC_ALPHA) on all four
+    /// channels. Note what that does to alpha itself: drawn onto a cleared target,
+    /// a becomes a * a. Partly transparent areas therefore fade a little more with
+    /// every pass they go through, and the look of the feedback depends on it.
+    static func make(
+        _ library: MTLLibrary, fragment: String, format: MTLPixelFormat, blended: Bool = true
+    ) throws -> MTLRenderPipelineState {
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.label = fragment
         descriptor.vertexFunction = try library.function(named: "fullscreen_vertex")
         descriptor.fragmentFunction = try library.function(named: fragment)
-        descriptor.colorAttachments[0].pixelFormat = format
+        let attachment = descriptor.colorAttachments[0]!
+        attachment.pixelFormat = format
+        if blended {
+            attachment.isBlendingEnabled = true
+            attachment.sourceRGBBlendFactor = .sourceAlpha
+            attachment.sourceAlphaBlendFactor = .sourceAlpha
+            attachment.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            attachment.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        }
         return try library.device.makeRenderPipelineState(descriptor: descriptor)
     }
 }
@@ -373,10 +504,12 @@ extension Renderer: MTKViewDelegate {
                 size: SIMD2(Float(view.drawableSize.width), Float(view.drawableSize.height)),
                 format: view.colorPixelFormat)
         } catch {
-            if frameIndex == 0 { FileHandle.standardError.write(Data("display pipeline: \(error)\n".utf8)) }
+            if !reportedDisplayError {
+                reportedDisplayError = true
+                FileHandle.standardError.write(Data("display pipeline: \(error)\n".utf8))
+            }
         }
         commandBuffer.present(drawable)
         commandBuffer.commit()
-        frameIndex += 1
     }
 }

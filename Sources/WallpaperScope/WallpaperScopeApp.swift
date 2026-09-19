@@ -16,6 +16,13 @@ struct WallpaperScopeApp: App {
             height: Renderer.canvasSize.height / 2
         )
         .commands {
+            CommandMenu("Grab") {
+                Button("Grab Screen") { model.grabScreen() }
+                    .keyboardShortcut("g")
+                Divider()
+                Button("Choose Grab Folder…") { model.chooseGrabFolder() }
+                Button("Show Grab Folder") { NSWorkspace.shared.open(model.grabFolder) }
+            }
             CommandMenu("Shaders") {
                 Button("Reload Shaders") { model.reloadShaders() }
                     .keyboardShortcut("r")
@@ -54,6 +61,11 @@ final class AppModel {
     }
 
     private var keyMonitor: Any?
+
+    /// Names this launch's grabs; the OF app's was rand() without a seed, hence
+    /// always 1883872436.
+    private let runID = UInt32.random(in: 1...UInt32(Int32.max))
+    private static let grabFolderKey = "grabFolder"
 
     init() {
         // Launched from a terminal, so the log should appear as it happens even when piped.
@@ -105,7 +117,7 @@ final class AppModel {
             case .clearFeedback(let opaque): renderer?.clearFeedback(opaque: opaque)
             case .copyPatternToFeedback: renderer?.copyPatternToFeedback()
             case .reloadShaders: reloadShaders()
-            case .grabScreen: message = "Screen grab is not ported yet."
+            case .grabScreen: grabScreen()
             }
         }
     }
@@ -128,6 +140,62 @@ final class AppModel {
                 case .idle, .running: break
                 }
             }
+        }
+    }
+
+    // MARK: Screen grabs
+
+    /// Where grabs are saved: ~/Pictures/Wallpaper Scope unless another folder was chosen.
+    var grabFolder: URL {
+        if let path = UserDefaults.standard.string(forKey: Self.grabFolderKey) {
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        let pictures = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+        return (pictures ?? FileManager.default.homeDirectoryForCurrentUser)
+            .appendingPathComponent("Wallpaper Scope", isDirectory: true)
+    }
+
+    func chooseGrabFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = grabFolder
+        panel.prompt = "Choose"
+        if panel.runModal() == .OK, let url = panel.url {
+            UserDefaults.standard.set(url.path, forKey: Self.grabFolderKey)
+        }
+    }
+
+    /// Saves the pattern and its lattice file. The pixels are taken now; encoding
+    /// and writing happen off the main thread so the frame rate does not hitch.
+    func grabScreen() {
+        guard let renderer else { return }
+        print("grabbing frame \(renderer.frameIndex)")
+        let grab = renderer.grabScreen(runID: runID)
+        let folder = grabFolder
+        Task.detached(priority: .userInitiated) {
+            let result = Result { try grab.write(to: folder) }
+            await MainActor.run { [weak self] in
+                switch result {
+                case .success(let url):
+                    print("grabbed \(url.path)")
+                    self?.notify("Saved \(url.lastPathComponent) and its lattice file to \(folder.path)")
+                case .failure(let error):
+                    let text = "Could not save the grab to \(folder.path): \(error.localizedDescription)"
+                    print(text)
+                    self?.message = text
+                }
+            }
+        }
+    }
+
+    /// A message that goes away by itself.
+    private func notify(_ text: String) {
+        message = text
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            if self?.message == text { self?.message = nil }
         }
     }
 

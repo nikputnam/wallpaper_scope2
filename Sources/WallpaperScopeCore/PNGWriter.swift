@@ -9,8 +9,9 @@ public enum PNGWriter {
         case cannotWrite(URL)
     }
 
-    /// Writes straight-alpha RGBA8 pixels (row 0 at the top) as a PNG.
-    public static func write(rgba: [UInt8], width: Int, height: Int, to url: URL) throws {
+    /// Writes straight-alpha RGBA8 pixels (row 0 at the top) as a PNG. With `opaque`
+    /// the alpha bytes are ignored and the file is plain RGB.
+    public static func write(rgba: [UInt8], width: Int, height: Int, opaque: Bool = false, to url: URL) throws {
         precondition(rgba.count == width * height * 4)
 
         guard
@@ -19,7 +20,8 @@ public enum PNGWriter {
                 width: width, height: height,
                 bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
                 space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+                bitmapInfo: CGBitmapInfo(
+                    rawValue: (opaque ? CGImageAlphaInfo.noneSkipLast : CGImageAlphaInfo.last).rawValue),
                 provider: provider, decode: nil, shouldInterpolate: false,
                 intent: .defaultIntent)
         else { throw Error.cannotCreateImage }

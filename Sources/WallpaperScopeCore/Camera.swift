@@ -28,6 +28,19 @@ public final class Camera: NSObject, AVCaptureVideoDataOutputSampleBufferDelegat
     public init(device: MTLDevice) {
         super.init()
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache)
+
+        // A session can be "running" and still deliver nothing: say why in the log.
+        let center = NotificationCenter.default
+        center.addObserver(forName: AVCaptureSession.runtimeErrorNotification, object: session, queue: nil) { note in
+            let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+            print("camera: runtime error: \(error?.localizedDescription ?? "unknown")")
+        }
+        center.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: nil) { _ in
+            print("camera: interrupted (in use elsewhere, or not available right now)")
+        }
+        center.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: nil) { _ in
+            print("camera: interruption ended")
+        }
     }
 
     /// Whether macOS has been asked for, and has granted, camera access.
